@@ -559,6 +559,9 @@ struct ARContainer: UIViewRepresentable {
             m.lightingModel = .constant
             let p = SCNNode(geometry: panel)
             p.position = SCNVector3(0, Float(ph / 2) + 0.005, -Float(size.height / 2) - 0.01)
+            // always turn to face you (around the vertical axis only, so it stays upright)
+            let face = SCNBillboardConstraint(); face.freeAxes = .Y
+            p.constraints = [face]
             // card 1 = a real 3D chart standing on the card; the rest = flat panels
             if i % Panel.all.count == 0 { let c = Chart3D.node(); chart = c; node.addChildNode(c) } else { node.addChildNode(p) }
             refThumbs[name] = nil   // card may have been re-taught
