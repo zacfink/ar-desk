@@ -99,6 +99,22 @@ struct ARContainer: UIViewRepresentable {
     final class Coord: NSObject, ARSCNViewDelegate {
         let model: Model
         init(_ m: Model) { model = m }
+        var cardNode: SCNNode?
+        var lastSeen: TimeInterval = 0
+
+        // Memory: the panel stays put while the card can't be recognized (blur, fast moves, looking away).
+        // But if the card's spot is in view and steady for 2 s and still not recognized, the card is gone: hide.
+        // ponytail: 2 s timeout guess, tune if it hides too eagerly or too late
+        func renderer(_ r: SCNSceneRenderer, updateAtTime t: TimeInterval) {
+            guard let node = cardNode, let view = r as? ARSCNView,
+                  let anchor = view.anchor(for: node) as? ARImageAnchor else { return }
+            if anchor.isTracked { lastSeen = t; node.isHidden = false; return }
+            guard let pov = r.pointOfView, r.isNode(node, insideFrustumOf: pov) else { lastSeen = t; return }
+            if t - lastSeen > 2, !node.isHidden {
+                node.isHidden = true
+                DispatchQueue.main.async { self.model.status = "Card gone. Put it back" }
+            }
+        }
 
         func renderer(_ r: SCNSceneRenderer, nodeFor anchor: ARAnchor) -> SCNNode? {
             guard let a = anchor as? ARImageAnchor else { return nil }
@@ -124,13 +140,14 @@ struct ARContainer: UIViewRepresentable {
             p.position = SCNVector3(0, Float(ph / 2) + 0.005, -Float(size.height / 2) - 0.01)
             node.addChildNode(p)
 
+            cardNode = node
             DispatchQueue.main.async { self.model.status = "Pinned ✓ move the card" }
             return node
         }
 
         func renderer(_ r: SCNSceneRenderer, didUpdate node: SCNNode, for anchor: ARAnchor) {
             guard let a = anchor as? ARImageAnchor else { return }
-            DispatchQueue.main.async { self.model.status = a.isTracked ? "Pinned ✓ move the card" : "Holding position…" }
+            DispatchQueue.main.async { self.model.status = a.isTracked ? "Pinned ✓ move the card" : (node.isHidden ? "Card gone. Put it back" : "Holding position…") }
         }
     }
 }
