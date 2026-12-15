@@ -161,10 +161,12 @@ struct ARContainer: UIViewRepresentable {
         // ponytail: 2D pinch from the camera image, no depth; add LiDAR depth to grab only near the chart
         func session(_ session: ARSession, didUpdate frame: ARFrame) {
             checkPresence(frame)
-            guard let chart, frame.timestamp - lastHand > 1.0 / 15 else { return }
+            guard frame.timestamp - lastHand > 1.0 / 15 else { return }
             lastHand = frame.timestamp
             let h = VNImageRequestHandler(cvPixelBuffer: frame.capturedImage, orientation: .right)
             try? h.perform([handReq])
+            airTap(frame)
+            guard let chart else { return }
             guard let hand = handReq.results?.first,
                   let t = try? hand.recognizedPoint(.thumbTip), let i = try? hand.recognizedPoint(.indexTip),
                   t.confidence > 0.5, i.confidence > 0.5 else { release(chart); return }
@@ -191,6 +193,54 @@ struct ARContainer: UIViewRepresentable {
             }
             pinchX = x
         }
+        // Air tap: the index fingertip, seen by Vision, is mapped onto the screen and hit-tests the panels.
+        // It's a touch when the fingertip's depth (from the occlusion depth map) reaches the panel's depth.
+        // ponytail: depth from person-segmentation estimate (~±3 cm); sceneDepth (LiDAR) if it's too jumpy
+        var touching = false
+        lazy var cursor: SCNNode = {
+            let n = SCNNode(geometry: SCNSphere(radius: 0.003))
+            n.geometry?.firstMaterial?.diffuse.contents = UIColor(red: 1, green: 0.31, blue: 0.71, alpha: 1)
+            n.geometry?.firstMaterial?.readsFromDepthBuffer = false
+            n.isHidden = true
+            model.view?.scene.rootNode.addChildNode(n)
+            return n
+        }()
+        func airTap(_ frame: ARFrame) {
+            guard let view = model.view, let hand = handReq.results?.first,
+                  let tip = try? hand.recognizedPoint(.indexTip), tip.confidence > 0.5 else { cursor.isHidden = true; touching = false; return }
+            // Vision (portrait, y-up, 0…1) → screen points (camera image is aspect-filled)
+            let res = frame.camera.imageResolution
+            let iw = res.height, ih = res.width, V = view.bounds.size
+            let sc = max(V.width / iw, V.height / ih)
+            let sp = CGPoint(x: tip.location.x * iw * sc - (iw * sc - V.width) / 2,
+                             y: (1 - tip.location.y) * ih * sc - (ih * sc - V.height) / 2)
+            guard let hit = view.hitTest(sp, options: [.searchMode: SCNHitTestSearchMode.closest.rawValue]).first(where: {
+                      ($0.node.geometry?.firstMaterial?.diffuse.contents as? Tappable) != nil }),
+                  let scene = hit.node.geometry?.firstMaterial?.diffuse.contents as? Tappable,
+                  let depth = frame.estimatedDepthData else { cursor.isHidden = true; touching = false; return }
+            // fingertip depth: portrait point → landscape depth map
+            CVPixelBufferLockBaseAddress(depth, .readOnly); defer { CVPixelBufferUnlockBaseAddress(depth, .readOnly) }
+            let dw = CVPixelBufferGetWidth(depth), dh = CVPixelBufferGetHeight(depth), row = CVPixelBufferGetBytesPerRow(depth)
+            let u = Int((1 - tip.location.y) * CGFloat(dw)), v = Int((1 - tip.location.x) * CGFloat(dh))
+            guard u >= 0, u < dw, v >= 0, v < dh, let base = CVPixelBufferGetBaseAddress(depth) else { return }
+            let fingerZ = (base + v * row).assumingMemoryBound(to: Float32.self)[u]
+            let camSpace = simd_mul(simd_inverse(frame.camera.transform), simd_float4(simd_float3(hit.worldCoordinates), 1))
+            let panelZ = -camSpace.z
+            cursor.isHidden = false
+            cursor.simdWorldPosition = simd_float3(hit.worldCoordinates)
+            let gap = fingerZ - panelZ   // > 0: finger still in front of the panel
+            if !touching, fingerZ > 0, abs(gap) < 0.03 {
+                touching = true
+                let tc = hit.textureCoordinates(withMappingChannel: 0)
+                let p = CGPoint(x: tc.x * scene.size.width, y: (1 - tc.y) * scene.size.height)
+                if let name = scene.nodes(at: p).compactMap(\.name).first {
+                    scene.tap(name)
+                    model.status = "Tapped \(name)"
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                }
+            } else if touching, gap < -0.06 || gap > 0.06 { touching = false }
+        }
+
         func session(_ session: ARSession, didFailWithError error: Error) {
             guard !Model.no4K else { return }
             Model.no4K = true
@@ -486,9 +536,36 @@ enum Chart3D {
 }
 
 // Today's and tomorrow's events from the iPhone calendar.
-final class CalendarScene: SKScene {
+// A panel scene with buttons you can tap in the air (named SKNodes).
+protocol Tappable: SKScene { func tap(_ name: String) }
+
+func button(_ text: String, name: String, at p: CGPoint) -> SKShapeNode {
+    let b = SKShapeNode(rectOf: CGSize(width: 170, height: 64), cornerRadius: 32)
+    b.name = name; b.position = p; b.lineWidth = 0
+    let l = SKLabelNode(text: text)
+    l.fontName = "HelveticaNeue-Bold"; l.fontSize = 28; l.verticalAlignmentMode = .center; l.name = name
+    b.addChild(l)
+    return b
+}
+
+final class CalendarScene: SKScene, Tappable {
     let store = EKEventStore()
     var last: TimeInterval = -100
+    var day = 0   // 0 today, 1 tomorrow
+    var buttons: [SKShapeNode] = []
+    func tap(_ name: String) {
+        day = name == "tomorrow" ? 1 : 0
+        last = -100
+        styleButtons()
+    }
+    func styleButtons() {
+        let teal = UIColor(red: 0.06, green: 0.46, blue: 0.43, alpha: 1)
+        for b in buttons {
+            let on = (b.name == "tomorrow") == (day == 1)
+            b.fillColor = on ? teal : UIColor(white: 0.88, alpha: 1)
+            (b.children.first as? SKLabelNode)?.fontColor = on ? .white : UIColor(white: 0.2, alpha: 1)
+        }
+    }
     var labels: [SKLabelNode] = []
 
     override init(size: CGSize) {
@@ -499,6 +576,9 @@ final class CalendarScene: SKScene {
         title.fontColor = UIColor(red: 0.06, green: 0.46, blue: 0.43, alpha: 1)
         title.horizontalAlignmentMode = .left; title.position = CGPoint(x: 30, y: 370)
         addChild(title)
+        buttons = [button("Today", name: "today", at: CGPoint(x: 410, y: 385)), button("Tomorrow", name: "tomorrow", at: CGPoint(x: 595, y: 385))]
+        buttons.forEach { addChild($0) }
+        styleButtons()
         for k in 0..<4 {
             let n = SKLabelNode(text: k == 0 ? "Loading…" : "")
             n.fontName = "HelveticaNeue-Medium"; n.fontSize = 32
@@ -518,13 +598,15 @@ final class CalendarScene: SKScene {
         last = t
         guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else { return }
         let now = Date(), cal = Calendar.current
-        let end = cal.date(byAdding: .day, value: 2, to: cal.startOfDay(for: now))!
-        let events = store.events(matching: store.predicateForEvents(withStart: now, end: end, calendars: nil))
+        let dayStart = cal.date(byAdding: .day, value: day, to: cal.startOfDay(for: now))!
+        let start = day == 0 ? now : dayStart
+        let end = cal.date(byAdding: .day, value: 1, to: dayStart)!
+        let events = store.events(matching: store.predicateForEvents(withStart: start, end: end, calendars: nil))
             .filter { !$0.isAllDay }.sorted { $0.startDate < $1.startDate }.prefix(4)
-        let f = DateFormatter(); f.dateFormat = "EEE h:mm a"
+        let f = DateFormatter(); f.dateFormat = "h:mm a"
         for (k, l) in labels.enumerated() {
             if k < events.count { let e = events[events.index(events.startIndex, offsetBy: k)]; l.text = "\(f.string(from: e.startDate))  \(e.title ?? "")" }
-            else { l.text = k == 0 && events.isEmpty ? "Nothing coming up" : "" }
+            else { l.text = k == 0 && events.isEmpty ? (day == 0 ? "Nothing else today" : "Nothing tomorrow") : "" }
         }
     }
 }
