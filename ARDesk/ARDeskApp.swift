@@ -15,9 +15,6 @@ final class Model: ObservableObject {
     @Published var cards = Model.savedCards()
     @Published var teaching = Model.savedCards().isEmpty
     @Published var status = ""
-    @Published var teachingBack = false
-    @Published var hasBack = FileManager.default.fileExists(atPath: Model.backURL.path)
-    static let backURL = dir.appendingPathComponent("back.png")
     static let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     static let maxCards = 4
     static func url(_ i: Int) -> URL { dir.appendingPathComponent("card\(i).png") }
@@ -32,7 +29,7 @@ struct ContentView: View {
         GeometryReader { geo in
             ZStack {
                 ARContainer(model: model)
-                if model.teaching || model.teachingBack {
+                if model.teaching {
                     // frame showing what gets captured (centre 50% of the camera image's width)
                     let shown = max(geo.size.width, geo.size.height * 0.75)
                     let w = shown * 0.5
@@ -42,23 +39,18 @@ struct ContentView: View {
                 }
                 VStack {
                     Spacer()
-                    Text(model.teachingBack ? "Lay a card FACE DOWN, fill the frame" : model.teaching ? "Card \(model.cards.count + 1): \(Panel.all[model.cards.count % Panel.all.count].name). Lay it flat, fill the frame" : model.status)
+                    Text(model.teaching ? "Card \(model.cards.count + 1): \(Panel.all[model.cards.count % Panel.all.count].name). Lay it flat, fill the frame" : model.status)
                         .font(.headline).foregroundStyle(.white).multilineTextAlignment(.center)
                         .padding(10).background(.black.opacity(0.5), in: Capsule())
                     HStack(spacing: 12) {
-                        if model.teachingBack {
-                            pill("Use card back") { capture(model) }
-                            pill("Cancel", dim: true) { model.teachingBack = false }
-                        } else if model.teaching {
+                        if model.teaching {
                             pill("Use this card") { capture(model) }
                             if !model.cards.isEmpty { pill("Cancel", dim: true) { model.teaching = false } }
                         } else {
                             if model.cards.count < Model.maxCards { pill("Add card") { model.teaching = true; restart(model) } }
-                            if !model.hasBack { pill("Teach back", dim: true) { model.teachingBack = true } }
                             pill("Reset", dim: true) {
                                 for i in 0..<Model.maxCards { try? FileManager.default.removeItem(at: Model.url(i)) }
-                                try? FileManager.default.removeItem(at: Model.backURL)
-                                model.cards = []; model.hasBack = false; model.teaching = true; restart(model)
+                                model.cards = []; model.teaching = true; restart(model)
                             }
                         }
                     }
@@ -81,11 +73,6 @@ func capture(_ model: Model) {
     let w = e.width * 0.5, h = w * 88 / 63
     let crop = CGRect(x: e.midX - w / 2, y: e.midY - h / 2, width: w, height: h)
     guard let cg = CIContext().createCGImage(img.cropped(to: crop), from: crop) else { return }
-    if model.teachingBack {
-        try? UIImage(cgImage: cg).pngData()?.write(to: Model.backURL)
-        model.hasBack = true; model.teachingBack = false
-        restart(model); return
-    }
     guard let slot = (0..<Model.maxCards).first(where: { !model.cards.contains($0) }) else { return }
     try? UIImage(cgImage: cg).pngData()?.write(to: Model.url(slot))
     model.cards = Model.savedCards()
@@ -103,13 +90,8 @@ func restart(_ model: Model) {
     }
     // World tracking keeps panels where cards were when a card blurs out of recognition;
     // tracked images still follow cards that move.
-    var all = refs
-    // The card back: every card shares it, so seeing it where a face was = that card got flipped.
-    if let cg = UIImage(contentsOfFile: Model.backURL.path)?.cgImage {
-        let b = ARReferenceImage(cg, orientation: .up, physicalWidth: Model.cardWidth); b.name = "back"; all.append(b)
-    }
     let c = ARWorldTrackingConfiguration()
-    c.detectionImages = Set(all)
+    c.detectionImages = Set(refs)
     c.maximumNumberOfTrackedImages = Model.maxCards
     view.session.run(c, options: [.resetTracking, .removeExistingAnchors])
     model.status = refs.isEmpty ? "" : "Looking for \(refs.count) card\(refs.count == 1 ? "" : "s")…"
@@ -165,21 +147,14 @@ struct ARContainer: UIViewRepresentable {
             DispatchQueue.main.async { self.model.status = "Let go" }
         }
         var lastSeen: [UUID: TimeInterval] = [:]
-        var backNode: SCNNode?
 
         // Memory: the panel stays put while the card can't be recognized (blur, fast moves, looking away).
         // But if the card's spot is in view and steady for 2 s and still not recognized, the card is gone: hide.
         // ponytail: 2 s timeout guess, tune if it hides too eagerly or too late
         func renderer(_ r: SCNSceneRenderer, updateAtTime t: TimeInterval) {
             guard let view = r as? ARSCNView, let pov = r.pointOfView else { return }
-            let back = backNode.flatMap { n in (view.anchor(for: n) as? ARImageAnchor)?.isTracked == true ? n.simdWorldPosition : nil }
             for (id, node) in nodes {
                 guard let anchor = view.anchor(for: node) as? ARImageAnchor else { continue }
-                // flipped: face not seen, back seen within 6 cm of where the face was → hide at once
-                if !anchor.isTracked, let back, simd_distance(back, node.simdWorldPosition) < 0.06 {
-                    if !node.isHidden { node.isHidden = true; DispatchQueue.main.async { self.model.status = "Flipped: hidden" } }
-                    continue
-                }
                 if anchor.isTracked || !r.isNode(node, insideFrustumOf: pov) { lastSeen[id] = t; node.isHidden = false; continue }
                 if t - (lastSeen[id] ?? t) > 2 { node.isHidden = true }
             }
@@ -188,7 +163,6 @@ struct ARContainer: UIViewRepresentable {
         func renderer(_ r: SCNSceneRenderer, nodeFor anchor: ARAnchor) -> SCNNode? {
             guard let a = anchor as? ARImageAnchor else { return nil }
             let node = SCNNode()
-            if a.referenceImage.name == "back" { backNode = node; return node }
             let size = a.referenceImage.physicalSize
 
             // teal outline hugging the card
