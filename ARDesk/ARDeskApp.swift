@@ -235,10 +235,13 @@ struct ARContainer: UIViewRepresentable {
         // It's a touch when the fingertip's depth (from the occlusion depth map) reaches the panel's depth.
         // ponytail: depth from person-segmentation estimate (~±3 cm); sceneDepth (LiDAR) if it's too jumpy
         var touching = false
-        var hoverName: String?, hoverSince: TimeInterval = 0
+        var hoverName: String?, hoverSince: TimeInterval = 0, hoverLastSeen: TimeInterval = 0
         weak var hoverScene: SKScene?
         func setHover(_ name: String?, _ scene: SKScene?, _ t: TimeInterval) {
-            guard name != hoverName || scene !== hoverScene else { return }
+            if name != nil, name == hoverName, scene === hoverScene { hoverLastSeen = t; return }
+            // sticky: a fingertip that jitters off the button for a moment keeps the hover
+            if name == nil, hoverName != nil, t - hoverLastSeen < 0.3 { return }
+            hoverLastSeen = t
             if let old = hoverName, let sc = hoverScene { sc.childNode(withName: "//" + old)?.run(.scale(to: 1, duration: 0.1)) }
             hoverName = name; hoverScene = scene; hoverSince = t
             if let name, let scene { scene.childNode(withName: "//" + name)?.run(.scale(to: 1.12, duration: 0.1)) }  // highlight: about to press
@@ -253,7 +256,7 @@ struct ARContainer: UIViewRepresentable {
         }()
         func airTap(_ frame: ARFrame) {
             guard let view = model.view, let hand = handReq.results?.first,
-                  let tip = try? hand.recognizedPoint(.indexTip), tip.confidence > 0.5 else { cursor.isHidden = true; touching = false; setHover(nil, nil, frame.timestamp); return }
+                  let tip = try? hand.recognizedPoint(.indexTip), tip.confidence > 0.5 else { cursor.isHidden = true; setHover(nil, nil, frame.timestamp); return }
             // Vision (portrait, y-up, 0…1) → screen points (camera image is aspect-filled)
             let res = frame.camera.imageResolution
             let iw = res.height, ih = res.width, V = view.bounds.size
@@ -263,7 +266,7 @@ struct ARContainer: UIViewRepresentable {
             guard let hit = view.hitTest(sp, options: [.searchMode: SCNHitTestSearchMode.closest.rawValue]).first(where: {
                       ($0.node.geometry?.firstMaterial?.diffuse.contents as? Tappable) != nil }),
                   let scene = hit.node.geometry?.firstMaterial?.diffuse.contents as? Tappable,
-                  let depth = frame.sceneDepth?.depthMap ?? frame.estimatedDepthData else { cursor.isHidden = true; touching = false; setHover(nil, nil, frame.timestamp); return }
+                  let depth = frame.sceneDepth?.depthMap ?? frame.estimatedDepthData else { cursor.isHidden = true; setHover(nil, nil, frame.timestamp); return }
             let tc = hit.textureCoordinates(withMappingChannel: 0)
             let sceneP = CGPoint(x: tc.x * scene.size.width, y: (1 - tc.y) * scene.size.height)
             setHover(scene.nodes(at: sceneP).compactMap(\.name).first, scene, frame.timestamp)
@@ -284,14 +287,12 @@ struct ARContainer: UIViewRepresentable {
             cursor.isHidden = false
             cursor.simdWorldPosition = simd_float3(hit.worldCoordinates)
             let gap = fingerZ - panelZ   // > 0: finger still in front of the panel
-            if !touching, gap < 0.03 {   // finger reached (or passed) the panel
+            // tap = finger at (or past) the panel while on a button it has been on for 0.12 s; once per push
+            if !touching, gap < 0.03, let name = hoverName, frame.timestamp - hoverSince > 0.12 {
                 touching = true
-                // only a deliberate tap: the finger rested on this button for 0.2 s first
-                if let name = hoverName, frame.timestamp - hoverSince > 0.2 {
-                    scene.tap(name)
-                    model.status = "Tapped \(name)"
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                }
+                scene.tap(name)
+                model.status = "Tapped \(name)"
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             } else if touching, gap > 0.06 { touching = false }   // pulled back: ready for the next tap
         }
 
