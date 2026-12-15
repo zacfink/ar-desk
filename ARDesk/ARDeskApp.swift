@@ -168,7 +168,11 @@ struct ARContainer: UIViewRepresentable {
             guard let hand = handReq.results?.first,
                   let t = try? hand.recognizedPoint(.thumbTip), let i = try? hand.recognizedPoint(.indexTip),
                   t.confidence > 0.5, i.confidence > 0.5 else { release(chart); return }
-            let pinched = hypot(t.location.x - i.location.x, t.location.y - i.location.y) < 0.05
+            // pinch = tips closer than ~40% of the index finger's length, so it works at any hand size
+            let gap = hypot(t.location.x - i.location.x, t.location.y - i.location.y)
+            var finger: CGFloat = 0.12
+            if let m = try? hand.recognizedPoint(.indexMCP), m.confidence > 0.3 { finger = hypot(i.location.x - m.location.x, i.location.y - m.location.y) }
+            let pinched = gap < max(0.03, finger * 0.4)
             guard pinched else { release(chart); return }
             let x = (t.location.x + i.location.x) / 2, y = (t.location.y + i.location.y) / 2
             if pinchX == nil {
@@ -299,7 +303,9 @@ struct ARContainer: UIViewRepresentable {
                 }
                 let inView = pts.allSatisfy { $0.x > 0 && $0.x < W && $0.y > 0 && $0.y < H }
                 let big = hypot(pts[0].x - pts[3].x, pts[0].y - pts[3].y) > 120
-                guard inView, big else { absentSince[name] = nil; continue }   // can't judge: keep it as is
+                // a hand (or anyone) over the card hides it from the camera, not from the desk
+                let covered = handCovers(frame, pts + [CGPoint(x: (pts[0].x + pts[3].x) / 2, y: (pts[0].y + pts[3].y) / 2)], W, H)
+                guard inView, big, !covered else { absentSince[name] = nil; continue }   // can't judge: keep it as is
                 let f = CIFilter(name: "CIPerspectiveCorrection", parameters: [kCIInputImageKey: img,
                     "inputTopLeft": CIVector(cgPoint: pts[0]), "inputTopRight": CIVector(cgPoint: pts[1]),
                     "inputBottomLeft": CIVector(cgPoint: pts[2]), "inputBottomRight": CIVector(cgPoint: pts[3])])
@@ -312,6 +318,19 @@ struct ARContainer: UIViewRepresentable {
                 }
             }
         }
+        // Person segmentation mask (same orientation as the camera image, low-res): any point on a hand?
+        func handCovers(_ frame: ARFrame, _ pts: [CGPoint], _ W: CGFloat, _ H: CGFloat) -> Bool {
+            guard let seg = frame.segmentationBuffer else { return false }
+            CVPixelBufferLockBaseAddress(seg, .readOnly); defer { CVPixelBufferUnlockBaseAddress(seg, .readOnly) }
+            guard let base = CVPixelBufferGetBaseAddress(seg) else { return false }
+            let sw = CVPixelBufferGetWidth(seg), sh = CVPixelBufferGetHeight(seg), row = CVPixelBufferGetBytesPerRow(seg)
+            let px = base.assumingMemoryBound(to: UInt8.self)
+            return pts.contains { p in   // p is CI (y-up) image coords
+                let x = Int(p.x / W * CGFloat(sw)), y = Int((H - p.y) / H * CGFloat(sh))
+                return x >= 0 && x < sw && y >= 0 && y < sh && px[y * row + x] > 0
+            }
+        }
+
         func show(_ node: SCNNode, _ on: Bool) {
             guard node.isHidden == on else { return }
             node.isHidden = !on
