@@ -8,6 +8,11 @@ targets:
     type: application
     platform: iOS
     sources: [ARDesk]
+    info:
+      path: ARDesk/Info.plist
+      properties:
+        NSLocalNetworkUsageDescription: "AR Desk finds your Mac on Wi-Fi to show its screen."
+        NSBonjourServices: ["_ardesk._tcp"]
     settings:
       base:
         DEVELOPMENT_TEAM: FNS5TTSTSH

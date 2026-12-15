@@ -11,6 +11,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		C5E6FA740E9254BEE5F1301A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		D518F1DA4015AC72C0FDC05A /* ARDeskApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ARDeskApp.swift; sourceTree = "<group>"; };
 		E8420D38F63B93BACFF95A87 /* ARDesk.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = ARDesk.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -20,6 +21,7 @@
 			isa = PBXGroup;
 			children = (
 				D518F1DA4015AC72C0FDC05A /* ARDeskApp.swift */,
+				C5E6FA740E9254BEE5F1301A /* Info.plist */,
 			);
 			path = ARDesk;
 			sourceTree = "<group>";
@@ -170,6 +172,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = FNS5TTSTSH;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = ARDesk/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = "AR Desk";
 				INFOPLIST_KEY_NSCalendarsFullAccessUsageDescription = "The calendar card shows your next events.";
 				INFOPLIST_KEY_NSCameraUsageDescription = "The camera finds your card and pins panels to it.";
@@ -258,6 +261,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = FNS5TTSTSH;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = ARDesk/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = "AR Desk";
 				INFOPLIST_KEY_NSCalendarsFullAccessUsageDescription = "The calendar card shows your next events.";
 				INFOPLIST_KEY_NSCameraUsageDescription = "The camera finds your card and pins panels to it.";

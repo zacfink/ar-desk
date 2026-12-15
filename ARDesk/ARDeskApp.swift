@@ -4,6 +4,7 @@ import SceneKit
 import SpriteKit
 import EventKit
 import Vision
+import Network
 
 @main
 struct ARDeskApp: App {
@@ -605,6 +606,19 @@ struct ARContainer: UIViewRepresentable {
             // always turn to face you (around the vertical axis only, so it stays upright)
             let face = SCNBillboardConstraint(); face.freeAxes = .Y
             p.constraints = [face]
+            if Panel.all[i % Panel.all.count].name == "Mac screen" {
+                // your Mac, live: a bigger 16:10 screen, fed by deskcast on the Mac
+                let mw: CGFloat = 0.26, mh: CGFloat = 0.1625
+                let plane = SCNPlane(width: mw, height: mh)
+                plane.cornerRadius = 0.004
+                let mm = plane.firstMaterial!
+                mm.diffuse.contents = MacLink.shared.last ?? MacLink.placeholder
+                mm.lightingModel = .constant; mm.isDoubleSided = true
+                MacLink.shared.materials.add(mm)
+                p.geometry = plane
+                p.pivot = SCNMatrix4MakeTranslation(0, -Float(mh / 2), 0)
+                MacLink.shared.start()
+            }
             // card 1 = a real 3D chart standing on the card; the rest = flat panels
             if i % Panel.all.count == 0 { let c = Chart3D.node(); chart = c; node.addChildNode(c) } else { node.addChildNode(p) }
             refThumbs[name] = nil   // card may have been re-taught
@@ -654,7 +668,7 @@ struct Panel {
     let lines: [String]
     static let all = [
         Panel(name: "Live chart", lines: []),
-        Panel(name: "Music", lines: ["[Song title]", "[Artist]", "⏮   ⏸   ⏭"]),
+        Panel(name: "Mac screen", lines: ["mac"]),
         Panel(name: "Calendar", lines: ["[Time] [Event]", "[Time] [Event]", "[Time] [Event]"]),
         Panel(name: "Notifications", lines: ["Messages: [Preview]", "GitHub: [Preview]", "Mail: [Preview]"]),
     ]
@@ -778,6 +792,57 @@ final class CalendarScene: SKScene, Tappable {
         for (k, l) in labels.enumerated() {
             if k < events.count { let e = events[events.index(events.startIndex, offsetBy: k)]; l.text = "\(f.string(from: e.startDate))  \(e.title ?? "")" }
             else { l.text = k == 0 && events.isEmpty ? (day == 0 ? "Nothing else today" : "Nothing tomorrow") : "" }
+        }
+    }
+}
+
+// Receives your Mac screen from deskcast (Bonjour _ardesk._tcp): 4-byte length + JPEG, repeated.
+final class MacLink {
+    static let shared = MacLink()
+    let materials = NSHashTable<SCNMaterial>.weakObjects()
+    var last: UIImage?
+    var browser: NWBrowser?, conn: NWConnection?
+    let q = DispatchQueue(label: "maclink")
+    static let placeholder: UIImage = UIGraphicsImageRenderer(size: CGSize(width: 800, height: 500)).image { ctx in
+        UIColor(white: 0.12, alpha: 1).setFill(); ctx.fill(CGRect(x: 0, y: 0, width: 800, height: 500))
+        let t = "Looking for your Mac…\nRun deskcast on the Mac" as NSString
+        t.draw(in: CGRect(x: 60, y: 200, width: 680, height: 200), withAttributes: [.font: UIFont.boldSystemFont(ofSize: 40), .foregroundColor: UIColor.white])
+    }
+
+    func start() {
+        guard browser == nil else { return }
+        let b = NWBrowser(for: .bonjour(type: "_ardesk._tcp", domain: nil), using: .tcp)
+        b.browseResultsChangedHandler = { results, _ in
+            guard self.conn == nil, let r = results.first else { return }
+            self.connect(r.endpoint)
+        }
+        b.start(queue: q)
+        browser = b
+    }
+    func connect(_ e: NWEndpoint) {
+        let c = NWConnection(to: e, using: .tcp)
+        c.stateUpdateHandler = { st in
+            switch st {
+            case .ready: self.readFrame(c)
+            case .failed, .cancelled: self.conn = nil   // browser reconnects on the next result change
+            default: break
+            }
+        }
+        conn = c
+        c.start(queue: q)
+    }
+    func readFrame(_ c: NWConnection) {
+        c.receive(minimumIncompleteLength: 4, maximumLength: 4) { head, _, done, err in
+            guard let head, head.count == 4, err == nil, !done else { c.cancel(); return }
+            let n = Int(head.withUnsafeBytes { $0.load(as: UInt32.self).bigEndian })
+            c.receive(minimumIncompleteLength: n, maximumLength: n) { body, _, done, err in
+                guard let body, err == nil, !done else { c.cancel(); return }
+                if let img = UIImage(data: body) {
+                    self.last = img
+                    DispatchQueue.main.async { self.materials.allObjects.forEach { $0.diffuse.contents = img } }
+                }
+                self.readFrame(c)
+            }
         }
     }
 }
