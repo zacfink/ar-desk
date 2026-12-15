@@ -20,6 +20,7 @@ final class Model: ObservableObject {
     static func url(_ i: Int) -> URL { dir.appendingPathComponent("card\(i).png") }
     static func savedCards() -> [Int] { (0..<maxCards).filter { FileManager.default.fileExists(atPath: url($0).path) } }
     static let cardWidth: CGFloat = 0.0635          // poker card, metres. ponytail: assumed, set to Zac's measured card width
+    static var no4K = false                          // set if 4K + occlusion can't run together
     static var imageAspect: CGFloat = 0.75          // camera image width/height in portrait (0.5625 at 4K)
     weak var view: ARSCNView?
 }
@@ -119,6 +120,13 @@ func restart(_ model: Model) {
         c.videoFormat = f
         Model.imageAspect = f.imageResolution.height / f.imageResolution.width
     }
+    // People occlusion: your hand draws in front of panels instead of behind them
+    if ARWorldTrackingConfiguration.supportsFrameSemantics(.personSegmentationWithDepth) {
+        c.frameSemantics.insert(.personSegmentationWithDepth)
+    }
+    if Model.no4K, let f = ARWorldTrackingConfiguration.supportedVideoFormats.first(where: { $0.imageResolution.width <= 1920 }) {
+        c.videoFormat = f; Model.imageAspect = f.imageResolution.height / f.imageResolution.width
+    }
     c.detectionImages = Set(refs)
     c.maximumNumberOfTrackedImages = Model.maxCards
     view.session.run(c, options: [.resetTracking, .removeExistingAnchors])
@@ -161,7 +169,15 @@ struct ARContainer: UIViewRepresentable {
                   t.confidence > 0.5, i.confidence > 0.5 else { release(chart); return }
             let pinched = hypot(t.location.x - i.location.x, t.location.y - i.location.y) < 0.05
             guard pinched else { release(chart); return }
-            let x = (t.location.x + i.location.x) / 2
+            let x = (t.location.x + i.location.x) / 2, y = (t.location.y + i.location.y) / 2
+            if pinchX == nil {
+                // start a grab only when the pinch is over the chart on screen (Vision: portrait, y-up, 0…1)
+                let res = frame.camera.imageResolution
+                let size = CGSize(width: res.height, height: res.width)
+                let p = frame.camera.projectPoint(chart.simdWorldPosition + simd_float3(0, 0.03, 0), orientation: .portrait, viewportSize: size)
+                let cx = p.x / size.width, cy = 1 - p.y / size.height
+                guard hypot(x - cx, y - cy) < 0.15 else { return }   // ponytail: 15% of screen radius, tune
+            }
             if let px = pinchX {
                 let dx = Float(x - px) * 2 * .pi   // full screen width = one full turn
                 DispatchQueue.main.async { chart.eulerAngles.y += dx }
@@ -169,6 +185,11 @@ struct ARContainer: UIViewRepresentable {
                 DispatchQueue.main.async { chart.removeAllActions(); self.model.status = "Grabbed ✊" }
             }
             pinchX = x
+        }
+        func session(_ session: ARSession, didFailWithError error: Error) {
+            guard !Model.no4K else { return }
+            Model.no4K = true
+            DispatchQueue.main.async { restart(self.model) }
         }
         func release(_ chart: SCNNode) {
             guard pinchX != nil else { return }
