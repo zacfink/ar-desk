@@ -2,6 +2,8 @@
 //   deskcast            whole main display
 //   deskcast Terminal   the first window of that app
 // Frames: JPEG, ~10 fps, 4-byte big-endian length prefix, over TCP. Found via Bonjour (_ardesk._tcp).
+// Security: a phone must first send the 32-char token from ~/.config/deskcast/token (built into AR Desk),
+// or it's dropped. Capture only runs while an approved phone is connected.
 import Foundation
 import ScreenCaptureKit
 import CoreImage
@@ -13,6 +15,12 @@ final class Cast: NSObject, SCStreamOutput {
     let q = DispatchQueue(label: "cast")
     var stream: SCStream?
     var busy = false
+
+    var app: String?
+    func clientsChanged() {   // on q
+        if !clients.isEmpty, stream == nil { Task { do { try await self.start(app: self.app) } catch { print("capture failed: \(error.localizedDescription)") } } }
+        if clients.isEmpty, let s = stream { stream = nil; Task { try? await s.stopCapture() }; print("idle: capture stopped") }
+    }
 
     func start(app: String?) async throws {
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
@@ -54,22 +62,28 @@ final class Cast: NSObject, SCStreamOutput {
 
 setvbuf(stdout, nil, _IONBF, 0)
 let cast = Cast()
+let token = (try? String(contentsOfFile: NSHomeDirectory() + "/.config/deskcast/token", encoding: .utf8))?
+    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+guard token.count == 32 else { print("missing ~/.config/deskcast/token"); exit(1) }
 let listener = try NWListener(using: .tcp)
 listener.service = NWListener.Service(name: Host.current().localizedName ?? "Mac", type: "_ardesk._tcp")
 listener.newConnectionHandler = { c in
     c.stateUpdateHandler = { st in
         switch st {
-        case .ready: cast.q.async { cast.clients.append(c) }; print("phone connected")
-        case .failed, .cancelled: cast.q.async { cast.clients.removeAll { $0 === c } }; print("phone left")
+        case .ready:
+            // first 32 bytes must be the token
+            c.receive(minimumIncompleteLength: 32, maximumLength: 32) { data, _, _, _ in
+                guard let data, String(decoding: data, as: UTF8.self) == token else { print("rejected a connection (bad token)"); c.cancel(); return }
+                cast.clients.append(c); print("phone connected"); cast.clientsChanged()
+            }
+        case .failed, .cancelled:
+            cast.q.async { if cast.clients.contains(where: { $0 === c }) { cast.clients.removeAll { $0 === c }; print("phone left"); cast.clientsChanged() } }
         default: break
         }
     }
     c.start(queue: cast.q)
 }
 listener.start(queue: cast.q)
-let app = CommandLine.arguments.dropFirst().first
-Task {
-    do { try await cast.start(app: app); print("ready: open AR Desk on the phone") }
-    catch { print("capture failed: \(error.localizedDescription)\nAllow Screen Recording for this app in System Settings › Privacy & Security."); exit(1) }
-}
+cast.app = CommandLine.arguments.dropFirst().first
+print("ready: waiting for AR Desk (capture starts when the phone connects)")
 dispatchMain()

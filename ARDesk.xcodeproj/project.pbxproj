@@ -8,9 +8,11 @@
 
 /* Begin PBXBuildFile section */
 		685B999B7ED4F2F041212F21 /* ARDeskApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = D518F1DA4015AC72C0FDC05A /* ARDeskApp.swift */; };
+		E757EF1551AA31B4E96FC80A /* DeskcastToken.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D4DE21F43D1C55A0EDADF1E /* DeskcastToken.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		8D4DE21F43D1C55A0EDADF1E /* DeskcastToken.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeskcastToken.swift; sourceTree = "<group>"; };
 		C5E6FA740E9254BEE5F1301A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		D518F1DA4015AC72C0FDC05A /* ARDeskApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ARDeskApp.swift; sourceTree = "<group>"; };
 		E8420D38F63B93BACFF95A87 /* ARDesk.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = ARDesk.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -21,6 +23,7 @@
 			isa = PBXGroup;
 			children = (
 				D518F1DA4015AC72C0FDC05A /* ARDeskApp.swift */,
+				8D4DE21F43D1C55A0EDADF1E /* DeskcastToken.swift */,
 				C5E6FA740E9254BEE5F1301A /* Info.plist */,
 			);
 			path = ARDesk;
@@ -102,6 +105,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				685B999B7ED4F2F041212F21 /* ARDeskApp.swift in Sources */,
+				E757EF1551AA31B4E96FC80A /* DeskcastToken.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -238,12 +238,30 @@ struct ARContainer: UIViewRepresentable {
 
         // Pinch to turn: thumb + index tips together = grab; sliding sideways turns the chart.
         // ponytail: 2D pinch from the camera image, no depth; add LiDAR depth to grab only near the chart
+        // Vision (hands 15×/s, card rectangles + which-card 5×/s) runs on its own queue so the camera
+        // view never stutters; results come back to the main thread. One frame in flight at a time.
+        let visionQ = DispatchQueue(label: "vision", qos: .userInteractive)
+        var visionBusy = false
+        var lastRects: TimeInterval = 0
         func session(_ session: ARSession, didUpdate frame: ARFrame) {
             checkPresence(frame)
-            guard frame.timestamp - lastHand > 1.0 / 15 else { return }
+            guard !visionBusy, frame.timestamp - lastHand > 1.0 / 15 else { return }
             lastHand = frame.timestamp
-            let h = VNImageRequestHandler(cvPixelBuffer: frame.capturedImage, orientation: .right)
-            try? h.perform([handReq])
+            visionBusy = true
+            let names = model.cards.map { "\($0)" } + (model.hasJoker ? ["joker"] : [])
+            let wantCards = frame.timestamp - lastRects > 0.2
+            let refs = Dictionary(uniqueKeysWithValues: names.compactMap { n in refThumb(n).map { (n, $0) } })
+            visionQ.async {
+                try? VNImageRequestHandler(cvPixelBuffer: frame.capturedImage, orientation: .right).perform([self.handReq])
+                let claims = wantCards ? self.findCards(frame, refs) : nil
+                DispatchQueue.main.async {
+                    self.visionBusy = false
+                    if let claims { self.lastRects = frame.timestamp; self.applyClaims(claims, frame) }
+                    self.handleHands(frame)
+                }
+            }
+        }
+        func handleHands(_ frame: ARFrame) {
             if pinchX == nil { airTap(frame) }   // pinching never taps
             guard let chart else { return }
             guard let hand = handReq.results?.first,
@@ -382,19 +400,15 @@ struct ARContainer: UIViewRepresentable {
             if let msg, model.status != msg { model.status = msg }
         }
         let ci = CIContext()
-        let rectReq: VNDetectRectanglesRequest = {
-            let r = VNDetectRectanglesRequest()
-            r.minimumAspectRatio = 0.55; r.maximumAspectRatio = 0.85   // card ≈ 0.71
-            r.minimumSize = 0.03; r.minimumConfidence = 0.5; r.maximumObservations = 8
-            return r
-        }()
-
         // Which taught card does this straightened crop show? Only a clear winner counts (look-alike faces).
         func classify(_ crop: CIImage, _ names: [String]) -> (name: String, score: Float)? {
+            classify(crop, Dictionary(uniqueKeysWithValues: names.compactMap { n in refThumb(n).map { (n, $0) } }))
+        }
+        func classify(_ crop: CIImage, _ refs: [String: [Float]]) -> (name: String, score: Float)? {
             var out = crop
             if out.extent.width > out.extent.height { out = out.oriented(.right) }
             guard let t = thumb(out) else { return nil }
-            let scores = names.compactMap { n in refThumb(n).map { (n, max(ncc(t, $0), ncc(Array(t.reversed()), $0))) } }
+            let scores = refs.map { (n, r) in (n, max(ncc(t, r), ncc(Array(t.reversed()), r))) }
                 .sorted { $0.1 > $1.1 }
             guard let top = scores.first, top.1 > 0.5,                        // ponytail: 0.5 match, 0.08 margin, tune
                   top.1 - (scores.dropFirst().first?.1 ?? 0) > 0.08 else { return nil }
@@ -454,6 +468,53 @@ struct ARContainer: UIViewRepresentable {
             return false
         }
 
+        // 2. Own finder (vision queue): every card-shaped rectangle, scored against every taught card.
+        // Look-alikes (Q/K/J of diamonds): a rectangle only counts for a clear winner.
+        var lastSeenNow = Set<String>()
+        func findCards(_ frame: ARFrame, _ refs: [String: [Float]]) -> [String: CGPoint] {
+            let req = VNDetectRectanglesRequest()
+            req.minimumAspectRatio = 0.55; req.maximumAspectRatio = 0.85   // card ≈ 0.71
+            req.minimumSize = 0.03; req.minimumConfidence = 0.5; req.maximumObservations = 8
+            try? VNImageRequestHandler(cvPixelBuffer: frame.capturedImage, orientation: .up).perform([req])
+            let img = CIImage(cvPixelBuffer: frame.capturedImage)
+            let W = img.extent.width, H = img.extent.height
+            var claims: [String: (score: Float, at: CGPoint)] = [:]
+            for r in req.results ?? [] {
+                func pt(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x * W, y: p.y * H) }
+                guard let crop = straighten(img, pt(r.topLeft), pt(r.topRight), pt(r.bottomLeft), pt(r.bottomRight)),
+                      let c = classify(crop, refs), c.score > (claims[c.name]?.score ?? 0) else { continue }
+                claims[c.name] = (c.score, CGPoint(x: r.boundingBox.midX, y: 1 - r.boundingBox.midY))  // image coords, top-left origin
+            }
+            return claims.mapValues(\.at)
+        }
+        func applyClaims(_ claims: [String: CGPoint], _ frame: ARFrame) {
+            guard let view = model.view else { return }
+            for (name, c) in claims where !lastSeenNow.contains(name) {   // ARKit already has it: skip
+                let q = frame.raycastQuery(from: c, allowing: .estimatedPlane, alignment: .horizontal)
+                guard let hit = view.session.raycast(q).first else { continue }
+                let n = cardNode(name)
+                if n.simdPosition == .zero {
+                    // first sighting: lay it flat, top edge facing away from you
+                    n.simdTransform = hit.worldTransform
+                    let toCam = frame.camera.transform.columns.3 - hit.worldTransform.columns.3
+                    n.simdEulerAngles = simd_float3(0, atan2(toCam.x, toCam.z), 0)
+                }
+                if model.locked && shown.contains(name) {
+                    var t = n.simdTransform; t.columns.3 = hit.worldTransform.columns.3
+                    relocate(name, t, frame.timestamp); continue
+                }
+                guard place(name, at: simd_make_float3(hit.worldTransform.columns.3)) else { continue }
+                absentSince[name] = nil; show(name, true)
+            }
+            jokerDedupe()
+        }
+
+        // Joker shows every panel; hide single cards' panels while it's up so nothing appears twice.
+        func jokerDedupe() {
+            let j = shown.contains("joker")
+            for (name, n) in cardNodes where name != "joker" { n.childNodes.forEach { $0.isHidden = j } }
+        }
+
         func cardNode(_ name: String) -> SCNNode {
             if let n = cardNodes[name] { return n }
             let n = name == "joker" ? makeSetupNode() : makeCardNode(name)
@@ -500,39 +561,8 @@ struct ARContainer: UIViewRepresentable {
                 if let c = classify(crop, names) { trusted[a.identifier] = c.name == name }
             }
 
-            // 2. our own finder for cards ARKit isn't tracking right now.
-            // Look-alike cards (Q/K/J of diamonds): each rectangle is scored against EVERY taught card and only
-            // counts for its best match, and only if it beats the runner-up clearly.
-            let missing = Set(names.filter { !seen.contains($0) })
-            if !missing.isEmpty {
-                try? VNImageRequestHandler(cvPixelBuffer: frame.capturedImage, orientation: .up).perform([rectReq])
-                var claims: [String: (score: Float, r: VNRectangleObservation)] = [:]
-                for r in rectReq.results ?? [] {
-                    func pt(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x * W, y: p.y * H) }
-                    guard let crop = straighten(img, pt(r.topLeft), pt(r.topRight), pt(r.bottomLeft), pt(r.bottomRight)),
-                          let c = classify(crop, names), missing.contains(c.name),
-                          c.score > (claims[c.name]?.score ?? 0) else { continue }
-                    claims[c.name] = (c.score, r)
-                }
-                for (name, claim) in claims {
-                    let c = CGPoint(x: claim.r.boundingBox.midX, y: 1 - claim.r.boundingBox.midY)   // image coords, top-left origin
-                    let q = frame.raycastQuery(from: c, allowing: .estimatedPlane, alignment: .horizontal)
-                    guard let hit = view.session.raycast(q).first else { continue }
-                    let n = cardNode(name)
-                    if n.simdPosition == .zero {
-                        // first sighting: lay it flat, top edge facing away from you
-                        n.simdTransform = hit.worldTransform
-                        let toCam = frame.camera.transform.columns.3 - hit.worldTransform.columns.3
-                        n.simdEulerAngles = simd_float3(0, atan2(toCam.x, toCam.z), 0)
-                    }
-                    if model.locked && shown.contains(name) {
-                        var t = n.simdTransform; t.columns.3 = hit.worldTransform.columns.3
-                        relocate(name, t, frame.timestamp); seen.insert(name); continue
-                    }
-                    guard place(name, at: simd_make_float3(hit.worldTransform.columns.3)) else { continue }
-                    seen.insert(name); absentSince[name] = nil; show(name, true)
-                }
-            }
+            // 2. our own finder runs on the vision queue (findCards) and lands in applyClaims.
+            lastSeenNow = seen
 
             // 3. presence check for shown cards nobody found this round (Follow mode only)
             if model.locked { return }
@@ -880,8 +910,13 @@ final class MacLink {
         let c = NWConnection(to: e, using: .tcp)
         c.stateUpdateHandler = { st in
             switch st {
-            case .ready: self.readFrame(c)
-            case .failed, .cancelled: self.conn = nil   // browser reconnects on the next result change
+            case .ready:
+                c.send(content: Data(deskcastToken.utf8), completion: .contentProcessed { _ in })   // prove it's Zac's phone
+                self.readFrame(c)
+            case .failed, .cancelled:
+                self.conn = nil
+                // retry in 3 s in case deskcast is still there (the browser only fires on changes)
+                self.q.asyncAfter(deadline: .now() + 3) { if self.conn == nil, let r = self.browser?.browseResults.first { self.connect(r.endpoint) } }
             default: break
             }
         }
