@@ -29,6 +29,7 @@ final class Model: ObservableObject {
 
 struct ContentView: View {
     @StateObject var model = Model()
+    @AppStorage("seenHelp") var seenHelp = false
     var body: some View {
         GeometryReader { geo in
             ZStack {
@@ -41,6 +42,7 @@ struct ContentView: View {
                         .frame(width: w, height: w * 88 / 63)
                         .position(x: geo.size.width / 2, y: geo.size.height / 2)
                 }
+                if !seenHelp { help }
                 VStack {
                     Spacer()
                     Text(model.teaching ? "Card \(model.cards.count + 1): \(Panel.all[model.cards.count % Panel.all.count].name). Lay it flat, fill the frame" : model.status)
@@ -62,6 +64,23 @@ struct ContentView: View {
                 }
             }
         }
+    }
+}
+
+extension ContentView {
+    // one-time how-to
+    var help: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("How it works").font(.title2.bold())
+            Label("Teach a card: lay it flat, fill the frame, tap Use this card", systemImage: "rectangle.portrait")
+            Label("Pinch over the chart and slide to turn it", systemImage: "hand.pinch")
+            Label("Tap a button by pushing your fingertip into it", systemImage: "hand.point.up.left")
+            Label("Flip a card or take it away to hide its panel", systemImage: "arrow.uturn.down")
+            Button("Got it") { seenHelp = true }
+                .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 12)
+                .background(Color(red: 0.06, green: 0.46, blue: 0.43), in: Capsule()).foregroundStyle(.white)
+        }
+        .padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24)).padding(24)
     }
 }
 
@@ -168,7 +187,7 @@ struct ARContainer: UIViewRepresentable {
             lastHand = frame.timestamp
             let h = VNImageRequestHandler(cvPixelBuffer: frame.capturedImage, orientation: .right)
             try? h.perform([handReq])
-            airTap(frame)
+            if pinchX == nil { airTap(frame) }   // pinching never taps
             guard let chart else { return }
             guard let hand = handReq.results?.first,
                   let t = try? hand.recognizedPoint(.thumbTip), let i = try? hand.recognizedPoint(.indexTip),
@@ -200,6 +219,14 @@ struct ARContainer: UIViewRepresentable {
         // It's a touch when the fingertip's depth (from the occlusion depth map) reaches the panel's depth.
         // ponytail: depth from person-segmentation estimate (~±3 cm); sceneDepth (LiDAR) if it's too jumpy
         var touching = false
+        var hoverName: String?, hoverSince: TimeInterval = 0
+        weak var hoverScene: SKScene?
+        func setHover(_ name: String?, _ scene: SKScene?, _ t: TimeInterval) {
+            guard name != hoverName || scene !== hoverScene else { return }
+            if let old = hoverName, let sc = hoverScene { sc.childNode(withName: "//" + old)?.run(.scale(to: 1, duration: 0.1)) }
+            hoverName = name; hoverScene = scene; hoverSince = t
+            if let name, let scene { scene.childNode(withName: "//" + name)?.run(.scale(to: 1.12, duration: 0.1)) }  // highlight: about to press
+        }
         lazy var cursor: SCNNode = {
             let n = SCNNode(geometry: SCNSphere(radius: 0.003))
             n.geometry?.firstMaterial?.diffuse.contents = UIColor(red: 1, green: 0.31, blue: 0.71, alpha: 1)
@@ -210,7 +237,7 @@ struct ARContainer: UIViewRepresentable {
         }()
         func airTap(_ frame: ARFrame) {
             guard let view = model.view, let hand = handReq.results?.first,
-                  let tip = try? hand.recognizedPoint(.indexTip), tip.confidence > 0.5 else { cursor.isHidden = true; touching = false; return }
+                  let tip = try? hand.recognizedPoint(.indexTip), tip.confidence > 0.5 else { cursor.isHidden = true; touching = false; setHover(nil, nil, frame.timestamp); return }
             // Vision (portrait, y-up, 0…1) → screen points (camera image is aspect-filled)
             let res = frame.camera.imageResolution
             let iw = res.height, ih = res.width, V = view.bounds.size
@@ -220,7 +247,10 @@ struct ARContainer: UIViewRepresentable {
             guard let hit = view.hitTest(sp, options: [.searchMode: SCNHitTestSearchMode.closest.rawValue]).first(where: {
                       ($0.node.geometry?.firstMaterial?.diffuse.contents as? Tappable) != nil }),
                   let scene = hit.node.geometry?.firstMaterial?.diffuse.contents as? Tappable,
-                  let depth = frame.sceneDepth?.depthMap ?? frame.estimatedDepthData else { cursor.isHidden = true; touching = false; return }
+                  let depth = frame.sceneDepth?.depthMap ?? frame.estimatedDepthData else { cursor.isHidden = true; touching = false; setHover(nil, nil, frame.timestamp); return }
+            let tc = hit.textureCoordinates(withMappingChannel: 0)
+            let sceneP = CGPoint(x: tc.x * scene.size.width, y: (1 - tc.y) * scene.size.height)
+            setHover(scene.nodes(at: sceneP).compactMap(\.name).first, scene, frame.timestamp)
             // fingertip depth: portrait point → landscape depth map
             CVPixelBufferLockBaseAddress(depth, .readOnly); defer { CVPixelBufferUnlockBaseAddress(depth, .readOnly) }
             let dw = CVPixelBufferGetWidth(depth), dh = CVPixelBufferGetHeight(depth), row = CVPixelBufferGetBytesPerRow(depth)
@@ -240,9 +270,8 @@ struct ARContainer: UIViewRepresentable {
             let gap = fingerZ - panelZ   // > 0: finger still in front of the panel
             if !touching, gap < 0.03 {   // finger reached (or passed) the panel
                 touching = true
-                let tc = hit.textureCoordinates(withMappingChannel: 0)
-                let p = CGPoint(x: tc.x * scene.size.width, y: (1 - tc.y) * scene.size.height)
-                if let name = scene.nodes(at: p).compactMap(\.name).first {
+                // only a deliberate tap: the finger rested on this button for 0.2 s first
+                if let name = hoverName, frame.timestamp - hoverSince > 0.2 {
                     scene.tap(name)
                     model.status = "Tapped \(name)"
                     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
@@ -273,6 +302,27 @@ struct ARContainer: UIViewRepresentable {
         var absentSince: [String: TimeInterval] = [:]
         var lastCheck: TimeInterval = 0
         var lastForward: simd_float3?
+        var trusted: [UUID: Bool] = [:]
+        var lastHintFound: TimeInterval = 0
+
+        // ---- plain status hints ----
+        func hint(_ frame: ARFrame, seen: Set<String>) {
+            if !seen.isEmpty || !shown.isEmpty { lastHintFound = frame.timestamp }
+            var msg: String?
+            if case .limited(let why) = frame.camera.trackingState {
+                switch why {
+                case .excessiveMotion: msg = "Hold still"
+                case .insufficientFeatures: msg = "Point at the desk"
+                case .initializing, .relocalizing: msg = "Getting ready…"
+                default: break
+                }
+            } else if let l = frame.lightEstimate, l.ambientIntensity < 250 {
+                msg = "Too dark: turn a light on"
+            } else if !model.cards.isEmpty, frame.timestamp - lastHintFound > 3 {
+                msg = "Move closer to a card"
+            }
+            if let msg, model.status != msg { model.status = msg }
+        }
         let ci = CIContext()
         let rectReq: VNDetectRectanglesRequest = {
             let r = VNDetectRectanglesRequest()
@@ -281,10 +331,60 @@ struct ARContainer: UIViewRepresentable {
             return r
         }()
 
+        // Which taught card does this straightened crop show? Only a clear winner counts (look-alike faces).
+        func classify(_ crop: CIImage, _ names: [String]) -> (name: String, score: Float)? {
+            var out = crop
+            if out.extent.width > out.extent.height { out = out.oriented(.right) }
+            guard let t = thumb(out) else { return nil }
+            let scores = names.compactMap { n in refThumb(n).map { (n, max(ncc(t, $0), ncc(Array(t.reversed()), $0))) } }
+                .sorted { $0.1 > $1.1 }
+            guard let top = scores.first, top.1 > 0.5,                        // ponytail: 0.5 match, 0.08 margin, tune
+                  top.1 - (scores.dropFirst().first?.1 ?? 0) > 0.08 else { return nil }
+            return (top.0, top.1)
+        }
+        func straighten(_ img: CIImage, _ tl: CGPoint, _ tr: CGPoint, _ bl: CGPoint, _ br: CGPoint) -> CIImage? {
+            CIFilter(name: "CIPerspectiveCorrection", parameters: [kCIInputImageKey: img,
+                "inputTopLeft": CIVector(cgPoint: tl), "inputTopRight": CIVector(cgPoint: tr),
+                "inputBottomLeft": CIVector(cgPoint: bl), "inputBottomRight": CIVector(cgPoint: br)])?.outputImage
+        }
+        // card corners (image top = -z) projected into the camera image (CI is y-up)
+        func corners(_ t: simd_float4x4, _ frame: ARFrame, _ W: CGFloat, _ H: CGFloat) -> [CGPoint] {
+            let w = Float(Model.cardWidth) / 2, h = w * 88 / 63
+            return [(-w, -h), (w, -h), (-w, h), (w, h)].map { (x, z) -> CGPoint in
+                let world = t * simd_float4(x, 0, z, 1)
+                let p = frame.camera.projectPoint(simd_make_float3(world), orientation: .landscapeRight, viewportSize: CGSize(width: W, height: H))
+                return CGPoint(x: p.x, y: H - p.y)
+            }
+        }
+
+        // ---- no flicker: fade, and a jump to a new spot needs two sightings that agree ----
+        var shown = Set<String>()
+        var pending: [String: simd_float3] = [:]
+        func show(_ name: String, _ on: Bool) {
+            guard let node = cardNodes[name], shown.contains(name) != on else { return }
+            node.removeAction(forKey: "fade")
+            if on {
+                shown.insert(name); node.isHidden = false
+                node.runAction(.fadeIn(duration: 0.2), forKey: "fade")
+                model.status = "Pinned ✓"
+            } else {
+                shown.remove(name)
+                node.runAction(.sequence([.fadeOut(duration: 0.3), .hide()]), forKey: "fade")
+                model.status = "Card's not there: hidden"
+            }
+        }
+        func place(_ name: String, at pos: simd_float3) -> Bool {
+            let n = cardNode(name)
+            if simd_distance(n.simdPosition, pos) < 0.05 || !shown.contains(name) { n.simdPosition = pos; pending[name] = nil; return true }
+            if let p = pending[name], simd_distance(p, pos) < 0.03 { n.simdPosition = pos; pending[name] = nil; return true }
+            pending[name] = pos   // first sighting somewhere new: wait for a second one
+            return false
+        }
+
         func cardNode(_ name: String) -> SCNNode {
             if let n = cardNodes[name] { return n }
             let n = makeCardNode(name)
-            n.isHidden = true
+            n.isHidden = true; n.opacity = 0
             model.view?.scene.rootNode.addChildNode(n)
             cardNodes[name] = n
             return n
@@ -296,20 +396,35 @@ struct ARContainer: UIViewRepresentable {
                 gen = model.generation
                 cardNodes.values.forEach { $0.removeFromParentNode() }
                 cardNodes = [:]; refThumbs = [:]; absentSince = [:]; chart = nil
+                shown = []; pending = [:]; trusted = [:]
             }
             var seen = Set<String>()
-            // 1. ARKit tracking, every frame
+            // 1. ARKit tracking, every frame — but only once our own picture test agrees it's that card
             for case let a as ARImageAnchor in frame.anchors where a.isTracked {
-                guard let name = a.referenceImage.name else { continue }
+                guard let name = a.referenceImage.name, trusted[a.identifier] == true else { continue }
                 let n = cardNode(name)
                 n.simdTransform = a.transform
-                seen.insert(name); absentSince[name] = nil; show(n, true)
+                pending[name] = nil
+                seen.insert(name); absentSince[name] = nil; show(name, true)
             }
             guard frame.timestamp - lastCheck > 0.2 else { return }
             lastCheck = frame.timestamp
             let img = CIImage(cvPixelBuffer: frame.capturedImage)
             let W = img.extent.width, H = img.extent.height
             let names = model.cards.map { "\($0)" }
+            hint(frame, seen: seen)
+
+            // wrong-card guard: re-check each tracked ARKit match (look-alike faces can fool ARKit)
+            for case let a as ARImageAnchor in frame.anchors where a.isTracked {
+                guard let name = a.referenceImage.name else { continue }
+                let pts = corners(a.transform, frame, W, H)
+                let big = hypot(pts[0].x - pts[3].x, pts[0].y - pts[3].y) > 120
+                guard big, !handCovers(frame, pts, W, H), let crop = straighten(img, pts[0], pts[1], pts[2], pts[3]) else {
+                    if trusted[a.identifier] == nil { trusted[a.identifier] = true }   // too small to judge: trust ARKit
+                    continue
+                }
+                if let c = classify(crop, names) { trusted[a.identifier] = c.name == name }
+            }
 
             // 2. our own finder for cards ARKit isn't tracking right now.
             // Look-alike cards (Q/K/J of diamonds): each rectangle is scored against EVERY taught card and only
@@ -319,32 +434,25 @@ struct ARContainer: UIViewRepresentable {
                 try? VNImageRequestHandler(cvPixelBuffer: frame.capturedImage, orientation: .up).perform([rectReq])
                 var claims: [String: (score: Float, r: VNRectangleObservation)] = [:]
                 for r in rectReq.results ?? [] {
-                    func pt(_ p: CGPoint) -> CIVector { CIVector(x: p.x * W, y: p.y * H) }
-                    guard var out = CIFilter(name: "CIPerspectiveCorrection", parameters: [kCIInputImageKey: img,
-                        "inputTopLeft": pt(r.topLeft), "inputTopRight": pt(r.topRight),
-                        "inputBottomLeft": pt(r.bottomLeft), "inputBottomRight": pt(r.bottomRight)])?.outputImage else { continue }
-                    if out.extent.width > out.extent.height { out = out.oriented(.right) }
-                    guard let t = thumb(out) else { continue }
-                    let scores = names.compactMap { n in refThumb(n).map { (n, max(ncc(t, $0), ncc(Array(t.reversed()), $0))) } }
-                        .sorted { $0.1 > $1.1 }
-                    guard let top = scores.first, top.1 > 0.5,                        // ponytail: 0.5 match, 0.08 margin, tune
-                          top.1 - (scores.dropFirst().first?.1 ?? 0) > 0.08,
-                          missing.contains(top.0), top.1 > (claims[top.0]?.score ?? 0) else { continue }
-                    claims[top.0] = (top.1, r)
+                    func pt(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x * W, y: p.y * H) }
+                    guard let crop = straighten(img, pt(r.topLeft), pt(r.topRight), pt(r.bottomLeft), pt(r.bottomRight)),
+                          let c = classify(crop, names), missing.contains(c.name),
+                          c.score > (claims[c.name]?.score ?? 0) else { continue }
+                    claims[c.name] = (c.score, r)
                 }
                 for (name, claim) in claims {
                     let c = CGPoint(x: claim.r.boundingBox.midX, y: 1 - claim.r.boundingBox.midY)   // image coords, top-left origin
                     let q = frame.raycastQuery(from: c, allowing: .estimatedPlane, alignment: .horizontal)
                     guard let hit = view.session.raycast(q).first else { continue }
                     let n = cardNode(name)
-                    if n.isHidden && n.simdPosition == .zero {
+                    if n.simdPosition == .zero {
                         // first sighting: lay it flat, top edge facing away from you
                         n.simdTransform = hit.worldTransform
                         let toCam = frame.camera.transform.columns.3 - hit.worldTransform.columns.3
                         n.simdEulerAngles = simd_float3(0, atan2(toCam.x, toCam.z), 0)
                     }
-                    n.simdPosition = simd_make_float3(hit.worldTransform.columns.3)
-                    seen.insert(name); absentSince[name] = nil; show(n, true)
+                    guard place(name, at: simd_make_float3(hit.worldTransform.columns.3)) else { continue }
+                    seen.insert(name); absentSince[name] = nil; show(name, true)
                 }
             }
 
@@ -353,15 +461,9 @@ struct ARContainer: UIViewRepresentable {
             defer { lastForward = fwd }
             guard let lf = lastForward, acos(min(1, simd_dot(fwd, lf))) < 0.05,   // steady: < ~3° turn per 0.2 s
                   case .normal = frame.camera.trackingState else { return }
-            for name in names where !seen.contains(name) {
-                guard let node = cardNodes[name], !node.isHidden, let ref = refThumb(name) else { continue }
-                let w = Float(Model.cardWidth) / 2, h = w * 88 / 63
-                // card corners (image top = -z), projected into the camera image (CI is y-up)
-                let pts = [(-w, -h), (w, -h), (-w, h), (w, h)].map { (x, z) -> CGPoint in
-                    let world = node.simdTransform * simd_float4(x, 0, z, 1)
-                    let p = frame.camera.projectPoint(simd_make_float3(world), orientation: .landscapeRight, viewportSize: CGSize(width: W, height: H))
-                    return CGPoint(x: p.x, y: H - p.y)
-                }
+            for name in names where !seen.contains(name) && shown.contains(name) {
+                guard let node = cardNodes[name], let ref = refThumb(name) else { continue }
+                let pts = corners(node.simdTransform, frame, W, H)
                 let inView = pts.allSatisfy { $0.x > 0 && $0.x < W && $0.y > 0 && $0.y < H }
                 let big = hypot(pts[0].x - pts[3].x, pts[0].y - pts[3].y) > 120
                 // a hand (or anyone) over the card hides it from the camera, not from the desk
@@ -375,7 +477,7 @@ struct ARContainer: UIViewRepresentable {
                 else {
                     let since = absentSince[name] ?? frame.timestamp
                     absentSince[name] = since
-                    if frame.timestamp - since > 1.0 { show(node, false) }
+                    if frame.timestamp - since > 1.0 { show(name, false) }
                 }
             }
         }
@@ -392,11 +494,6 @@ struct ARContainer: UIViewRepresentable {
             }
         }
 
-        func show(_ node: SCNNode, _ on: Bool) {
-            guard node.isHidden == on else { return }
-            node.isHidden = !on
-            model.status = on ? "Pinned ✓" : "Card's not there: hidden"
-        }
         func refThumb(_ name: String) -> [Float]? {
             if let t = refThumbs[name] { return t }
             guard let i = Int(name), let cg = UIImage(contentsOfFile: Model.url(i).path)?.cgImage,
