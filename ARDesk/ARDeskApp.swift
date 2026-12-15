@@ -20,6 +20,7 @@ final class Model: ObservableObject {
     static func url(_ i: Int) -> URL { dir.appendingPathComponent("card\(i).png") }
     static func savedCards() -> [Int] { (0..<maxCards).filter { FileManager.default.fileExists(atPath: url($0).path) } }
     static let cardWidth: CGFloat = 0.0635          // poker card, metres. ponytail: assumed, set to Zac's measured card width
+    static var noLidar = false                       // set if LiDAR depth can't run alongside occlusion
     static var no4K = false                          // set if 4K + occlusion can't run together
     static var imageAspect: CGFloat = 0.75          // camera image width/height in portrait (0.5625 at 4K)
     weak var view: ARSCNView?
@@ -126,6 +127,8 @@ func restart(_ model: Model) {
     if ARWorldTrackingConfiguration.supportsFrameSemantics(.personSegmentationWithDepth) {
         c.frameSemantics.insert(.personSegmentationWithDepth)
     }
+    // LiDAR depth for air taps
+    if !Model.noLidar, ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) { c.frameSemantics.insert(.sceneDepth) }
     if Model.no4K, let f = ARWorldTrackingConfiguration.supportedVideoFormats.first(where: { $0.imageResolution.width <= 1920 }) {
         c.videoFormat = f; Model.imageAspect = f.imageResolution.height / f.imageResolution.width
     }
@@ -217,19 +220,25 @@ struct ARContainer: UIViewRepresentable {
             guard let hit = view.hitTest(sp, options: [.searchMode: SCNHitTestSearchMode.closest.rawValue]).first(where: {
                       ($0.node.geometry?.firstMaterial?.diffuse.contents as? Tappable) != nil }),
                   let scene = hit.node.geometry?.firstMaterial?.diffuse.contents as? Tappable,
-                  let depth = frame.estimatedDepthData else { cursor.isHidden = true; touching = false; return }
+                  let depth = frame.sceneDepth?.depthMap ?? frame.estimatedDepthData else { cursor.isHidden = true; touching = false; return }
             // fingertip depth: portrait point → landscape depth map
             CVPixelBufferLockBaseAddress(depth, .readOnly); defer { CVPixelBufferUnlockBaseAddress(depth, .readOnly) }
             let dw = CVPixelBufferGetWidth(depth), dh = CVPixelBufferGetHeight(depth), row = CVPixelBufferGetBytesPerRow(depth)
             let u = Int((1 - tip.location.y) * CGFloat(dw)), v = Int((1 - tip.location.x) * CGFloat(dh))
             guard u >= 0, u < dw, v >= 0, v < dh, let base = CVPixelBufferGetBaseAddress(depth) else { return }
-            let fingerZ = (base + v * row).assumingMemoryBound(to: Float32.self)[u]
+            // nearest depth in a 7×7 patch: LiDAR is coarse, and the finger is the closest thing there
+            var fingerZ = Float.greatestFiniteMagnitude
+            for yy in max(0, v - 3)...min(dh - 1, v + 3) {
+                let rowp = (base + yy * row).assumingMemoryBound(to: Float32.self)
+                for xx in max(0, u - 3)...min(dw - 1, u + 3) where rowp[xx] > 0.05 { fingerZ = min(fingerZ, rowp[xx]) }
+            }
+            guard fingerZ < 5 else { return }
             let camSpace = simd_mul(simd_inverse(frame.camera.transform), simd_float4(simd_float3(hit.worldCoordinates), 1))
             let panelZ = -camSpace.z
             cursor.isHidden = false
             cursor.simdWorldPosition = simd_float3(hit.worldCoordinates)
             let gap = fingerZ - panelZ   // > 0: finger still in front of the panel
-            if !touching, fingerZ > 0, abs(gap) < 0.03 {
+            if !touching, gap < 0.03 {   // finger reached (or passed) the panel
                 touching = true
                 let tc = hit.textureCoordinates(withMappingChannel: 0)
                 let p = CGPoint(x: tc.x * scene.size.width, y: (1 - tc.y) * scene.size.height)
@@ -238,12 +247,12 @@ struct ARContainer: UIViewRepresentable {
                     model.status = "Tapped \(name)"
                     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 }
-            } else if touching, gap < -0.06 || gap > 0.06 { touching = false }
+            } else if touching, gap > 0.06 { touching = false }   // pulled back: ready for the next tap
         }
 
         func session(_ session: ARSession, didFailWithError error: Error) {
-            guard !Model.no4K else { return }
-            Model.no4K = true
+            // fall back step by step: first drop 4K, then LiDAR depth
+            if !Model.no4K { Model.no4K = true } else if !Model.noLidar { Model.noLidar = true } else { return }
             DispatchQueue.main.async { restart(self.model) }
         }
         func release(_ chart: SCNNode) {
@@ -302,29 +311,31 @@ struct ARContainer: UIViewRepresentable {
             let W = img.extent.width, H = img.extent.height
             let names = model.cards.map { "\($0)" }
 
-            // 2. our own finder for cards ARKit isn't tracking right now
-            let missing = names.filter { !seen.contains($0) }
+            // 2. our own finder for cards ARKit isn't tracking right now.
+            // Look-alike cards (Q/K/J of diamonds): each rectangle is scored against EVERY taught card and only
+            // counts for its best match, and only if it beats the runner-up clearly.
+            let missing = Set(names.filter { !seen.contains($0) })
             if !missing.isEmpty {
                 try? VNImageRequestHandler(cvPixelBuffer: frame.capturedImage, orientation: .up).perform([rectReq])
-                var taken = Set<Int>()
-                for name in missing {
-                    guard let ref = refThumb(name) else { continue }
-                    var best: (k: Int, score: Float, r: VNRectangleObservation)?
-                    for (k, r) in (rectReq.results ?? []).enumerated() where !taken.contains(k) {
-                        func pt(_ p: CGPoint) -> CIVector { CIVector(x: p.x * W, y: p.y * H) }
-                        guard var out = CIFilter(name: "CIPerspectiveCorrection", parameters: [kCIInputImageKey: img,
-                            "inputTopLeft": pt(r.topLeft), "inputTopRight": pt(r.topRight),
-                            "inputBottomLeft": pt(r.bottomLeft), "inputBottomRight": pt(r.bottomRight)])?.outputImage else { continue }
-                        if out.extent.width > out.extent.height { out = out.oriented(.right) }
-                        guard let t = thumb(out) else { continue }
-                        let score = max(ncc(t, ref), ncc(Array(t.reversed()), ref))   // either way up
-                        if score > (best?.score ?? 0.5) { best = (k, score, r) }   // ponytail: 0.5 match threshold, tune
-                    }
-                    guard let best else { continue }
-                    let c = CGPoint(x: best.r.boundingBox.midX, y: 1 - best.r.boundingBox.midY)   // image coords, top-left origin
+                var claims: [String: (score: Float, r: VNRectangleObservation)] = [:]
+                for r in rectReq.results ?? [] {
+                    func pt(_ p: CGPoint) -> CIVector { CIVector(x: p.x * W, y: p.y * H) }
+                    guard var out = CIFilter(name: "CIPerspectiveCorrection", parameters: [kCIInputImageKey: img,
+                        "inputTopLeft": pt(r.topLeft), "inputTopRight": pt(r.topRight),
+                        "inputBottomLeft": pt(r.bottomLeft), "inputBottomRight": pt(r.bottomRight)])?.outputImage else { continue }
+                    if out.extent.width > out.extent.height { out = out.oriented(.right) }
+                    guard let t = thumb(out) else { continue }
+                    let scores = names.compactMap { n in refThumb(n).map { (n, max(ncc(t, $0), ncc(Array(t.reversed()), $0))) } }
+                        .sorted { $0.1 > $1.1 }
+                    guard let top = scores.first, top.1 > 0.5,                        // ponytail: 0.5 match, 0.08 margin, tune
+                          top.1 - (scores.dropFirst().first?.1 ?? 0) > 0.08,
+                          missing.contains(top.0), top.1 > (claims[top.0]?.score ?? 0) else { continue }
+                    claims[top.0] = (top.1, r)
+                }
+                for (name, claim) in claims {
+                    let c = CGPoint(x: claim.r.boundingBox.midX, y: 1 - claim.r.boundingBox.midY)   // image coords, top-left origin
                     let q = frame.raycastQuery(from: c, allowing: .estimatedPlane, alignment: .horizontal)
                     guard let hit = view.session.raycast(q).first else { continue }
-                    taken.insert(best.k)
                     let n = cardNode(name)
                     if n.isHidden && n.simdPosition == .zero {
                         // first sighting: lay it flat, top edge facing away from you
@@ -393,9 +404,9 @@ struct ARContainer: UIViewRepresentable {
             refThumbs[name] = t
             return t
         }
-        // 16×22 grey thumbnail
+        // 32×44 grey thumbnail (big enough to tell Q/K/J faces apart)
         func thumb(_ im: CIImage) -> [Float]? {
-            let tw = 16, th = 22, e = im.extent
+            let tw = 32, th = 44, e = im.extent
             guard e.width > 0, e.height > 0 else { return nil }
             let small = im.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY)
                 .concatenating(CGAffineTransform(scaleX: CGFloat(tw) / e.width, y: CGFloat(th) / e.height)))
