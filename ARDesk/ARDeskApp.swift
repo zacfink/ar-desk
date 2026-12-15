@@ -3,6 +3,7 @@ import ARKit
 import SceneKit
 import SpriteKit
 import EventKit
+import Vision
 
 @main
 struct ARDeskApp: App {
@@ -102,6 +103,7 @@ struct ARContainer: UIViewRepresentable {
     func makeUIView(context: Context) -> ARSCNView {
         let v = ARSCNView()
         v.delegate = context.coordinator
+        v.session.delegate = context.coordinator
         v.automaticallyUpdatesLighting = true
         model.view = v
         restart(model)
@@ -109,10 +111,41 @@ struct ARContainer: UIViewRepresentable {
     }
     func updateUIView(_ v: ARSCNView, context: Context) {}
 
-    final class Coord: NSObject, ARSCNViewDelegate {
+    final class Coord: NSObject, ARSCNViewDelegate, ARSessionDelegate {
         let model: Model
         init(_ m: Model) { model = m }
         var nodes: [UUID: SCNNode] = [:]
+        var chart: SCNNode?
+        var lastHand: TimeInterval = 0
+        var pinchX: CGFloat?
+        let handReq: VNDetectHumanHandPoseRequest = { let r = VNDetectHumanHandPoseRequest(); r.maximumHandCount = 1; return r }()
+
+        // Pinch to turn: thumb + index tips together = grab; sliding sideways turns the chart.
+        // ponytail: 2D pinch from the camera image, no depth; add LiDAR depth to grab only near the chart
+        func session(_ session: ARSession, didUpdate frame: ARFrame) {
+            guard let chart, frame.timestamp - lastHand > 1.0 / 15 else { return }
+            lastHand = frame.timestamp
+            let h = VNImageRequestHandler(cvPixelBuffer: frame.capturedImage, orientation: .right)
+            try? h.perform([handReq])
+            guard let hand = handReq.results?.first,
+                  let t = try? hand.recognizedPoint(.thumbTip), let i = try? hand.recognizedPoint(.indexTip),
+                  t.confidence > 0.5, i.confidence > 0.5 else { release(chart); return }
+            let pinched = hypot(t.location.x - i.location.x, t.location.y - i.location.y) < 0.05
+            guard pinched else { release(chart); return }
+            let x = (t.location.x + i.location.x) / 2
+            if let px = pinchX {
+                let dx = Float(x - px) * 2 * .pi   // full screen width = one full turn
+                DispatchQueue.main.async { chart.eulerAngles.y += dx }
+            } else {
+                DispatchQueue.main.async { chart.removeAllActions(); self.model.status = "Grabbed ✊" }
+            }
+            pinchX = x
+        }
+        func release(_ chart: SCNNode) {
+            guard pinchX != nil else { return }
+            pinchX = nil
+            DispatchQueue.main.async { self.model.status = "Let go" }
+        }
         var lastSeen: [UUID: TimeInterval] = [:]
 
         // Memory: the panel stays put while the card can't be recognized (blur, fast moves, looking away).
@@ -151,7 +184,7 @@ struct ARContainer: UIViewRepresentable {
             let p = SCNNode(geometry: panel)
             p.position = SCNVector3(0, Float(ph / 2) + 0.005, -Float(size.height / 2) - 0.01)
             // card 1 = a real 3D chart standing on the card; the rest = flat panels
-            node.addChildNode(i % Panel.all.count == 0 ? Chart3D.node() : p)
+            if i % Panel.all.count == 0 { let c = Chart3D.node(); chart = c; node.addChildNode(c) } else { node.addChildNode(p) }
 
             nodes[a.identifier] = node
             DispatchQueue.main.async { self.model.status = "Pinned ✓" }
