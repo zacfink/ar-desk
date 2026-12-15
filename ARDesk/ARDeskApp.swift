@@ -279,8 +279,20 @@ struct ARContainer: UIViewRepresentable {
 
         // Screens grow as you step back so they stay readable; desk models (the chart) keep real size.
         // ponytail: linear past 40 cm, capped at 3×; tune the 0.4 / 3 if it feels off
+        var lookedSid = -1
         func renderer(_ r: SCNSceneRenderer, updateAtTime t: TimeInterval) {
             guard let cam = r.pointOfView?.simdWorldPosition else { return }
+            // tell the Mac which window card you're looking at, so its hotkey throws the front window there
+            var best: (sid: Int, d: Float)?
+            for n in screens where n.parent != nil && n.presentation.opacity > 0.1 {
+                guard let nm = n.name, nm.hasPrefix("sid-"), let sid = Int(nm.dropFirst(4)), !(n.parent?.isHidden ?? true) else { continue }
+                let p = r.projectPoint(n.presentation.worldPosition)
+                guard p.z > 0, p.z < 1 else { continue }
+                let c = (r as? SCNView)?.bounds.size ?? .zero
+                let d = hypot(Float(p.x) - Float(c.width) / 2, Float(p.y) - Float(c.height) / 2)
+                if d < (best?.d ?? .greatestFiniteMagnitude) { best = (sid, d) }
+            }
+            if let b = best, b.sid != lookedSid { lookedSid = b.sid; MacLink.shared.send("look \(b.sid)") }
             for n in screens where n.parent != nil {
                 let d = simd_distance(cam, n.simdWorldPosition)
                 n.simdScale = simd_float3(repeating: Float(min(3, max(1, d / 0.4))))
@@ -782,6 +794,14 @@ struct ARContainer: UIViewRepresentable {
                 MacLink.shared.add(mm, sid)
                 p.geometry = plane
                 p.pivot = SCNMatrix4MakeTranslation(0, -Float(mh / 2), 0)
+                p.name = "sid-\(sid)"
+                // ◀ window name ▶ bar above the screen: air-tap to flip through your Mac's windows
+                let bar = SCNPlane(width: mw, height: 0.028); bar.cornerRadius = 0.004
+                bar.firstMaterial?.diffuse.contents = MacBar(sid)
+                bar.firstMaterial?.diffuse.contentsTransform = SCNMatrix4Translate(SCNMatrix4MakeScale(1, -1, 1), 0, 1, 0)
+                bar.firstMaterial?.lightingModel = .constant; bar.firstMaterial?.isDoubleSided = true
+                let b = SCNNode(geometry: bar); b.position = SCNVector3(0, Float(mh / 2) + 0.02, 0)
+                p.addChildNode(b)
                 MacLink.shared.start()
             }
             // card 1 = a real 3D chart standing on the card; the rest = flat panels
@@ -893,6 +913,32 @@ enum Chart3D {
 // A panel scene with buttons you can tap in the air (named SKNodes).
 protocol Tappable: SKScene { func tap(_ name: String) }
 
+// ◀ name ▶ above a Mac screen: air-tap the arrows to switch which window it shows
+final class MacBar: SKScene, Tappable {
+    static let all = NSHashTable<MacBar>.weakObjects()
+    let sid: Int
+    let title = SKLabelNode(text: "")
+    init(_ sid: Int) {
+        self.sid = sid
+        super.init(size: CGSize(width: 930, height: 100))
+        backgroundColor = UIColor(white: 0.1, alpha: 0.85)
+        for (n, x, t) in [("prev", 60.0, "◀"), ("next", 870.0, "▶")] {
+            let b = SKShapeNode(rectOf: CGSize(width: 100, height: 80), cornerRadius: 16)
+            b.fillColor = UIColor(red: 1, green: 0.31, blue: 0.71, alpha: 1); b.strokeColor = .clear
+            b.name = n; b.position = CGPoint(x: x, y: 50)
+            let l = SKLabelNode(text: t); l.fontSize = 44; l.fontName = "HelveticaNeue-Bold"; l.verticalAlignmentMode = .center
+            b.addChild(l); addChild(b)
+        }
+        title.text = MacLink.shared.titles[sid] ?? (sid == 0 ? "Whole screen" : "Window \(sid)")
+        title.fontName = "HelveticaNeue-Bold"; title.fontSize = 40; title.fontColor = .white
+        title.verticalAlignmentMode = .center; title.position = CGPoint(x: 465, y: 50)
+        addChild(title)
+        MacBar.all.add(self)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    func tap(_ name: String) { MacLink.shared.send("\(name) \(sid)") }
+}
+
 func button(_ text: String, name: String, at p: CGPoint) -> SKShapeNode {
     let b = SKShapeNode(rectOf: CGSize(width: 170, height: 64), cornerRadius: 32)
     b.name = name; b.position = p; b.lineWidth = 0
@@ -973,6 +1019,12 @@ final class MacLink {
     var browser: NWBrowser?, conn: NWConnection?
     var tries = 0
     let q = DispatchQueue(label: "maclink")
+    var titles: [Int: String] = [:]
+    var lastLook = ""
+    func send(_ line: String) {
+        if line.hasPrefix("look") { lastLook = line }
+        conn?.send(content: Data((line + "\n").utf8), completion: .contentProcessed { _ in })
+    }
     func add(_ m: SCNMaterial, _ sid: Int) {
         if materials[sid] == nil { materials[sid] = .weakObjects() }
         materials[sid]?.add(m)
@@ -999,6 +1051,7 @@ final class MacLink {
             switch st {
             case .ready:
                 c.send(content: Data(deskcastToken.utf8), completion: .contentProcessed { _ in })   // prove it's Zac's phone
+                if !self.lastLook.isEmpty { c.send(content: Data((self.lastLook + "\n").utf8), completion: .contentProcessed { _ in }) }
                 self.readFrame(c)
             case .waiting:
                 c.cancel()   // this path (e.g. loopback/AWDL copy of the service) can't reach it: try the next one
@@ -1025,7 +1078,11 @@ final class MacLink {
             let n = Int(head.dropFirst().withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian })
             c.receive(minimumIncompleteLength: n, maximumLength: n) { body, _, done, err in
                 guard let body, err == nil, !done else { c.cancel(); return }
-                if let img = UIImage(data: body) {
+                if sid >= 0x80 {   // title packet: what window this stream shows
+                    let t = String(decoding: body, as: UTF8.self)
+                    self.titles[sid - 0x80] = t
+                    DispatchQueue.main.async { MacBar.all.allObjects.filter { $0.sid == sid - 0x80 }.forEach { $0.title.text = t } }
+                } else if let img = UIImage(data: body) {
                     self.last[sid] = img
                     let mats = self.materials[sid]?.allObjects ?? []
                     DispatchQueue.main.async { mats.forEach { $0.diffuse.contents = img } }

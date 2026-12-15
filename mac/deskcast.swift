@@ -1,29 +1,31 @@
-// deskcast: streams your Mac screen (or one app's window) to AR Desk on the iPhone.
-// Stream 0 = whole main display; streams 1… = one window each of the apps listed (one per line)
-// in ~/.config/deskcast/windows. Packet: 1-byte stream id, 4-byte big-endian length, JPEG (~10 fps).
-// Found via Bonjour (_ardesk._tcp).
-// Security: a phone must first send the 32-char token from ~/.config/deskcast/token (built into AR Desk),
-// or it's dropped. Capture only runs while an approved phone is connected.
-import Foundation
+// deskcast: streams your Mac to AR Desk on the iPhone. Stream 0 = card "Mac screen", 1… = "Mac window N".
+// What each stream shows is in ~/.config/deskcast/windows, one line per stream: "screen" or an app name.
+// Change it from the phone (air-tap ◀ ▶ above a screen) or here: ⌃⌥⌘T throws the front window onto the
+// card the phone is looking at.
+// Packets to the phone: 1-byte stream id, 4-byte big-endian length, body. id < 0x80: JPEG (~10 fps);
+// id ≥ 0x80: UTF-8 title of stream (id − 0x80). Phone → Mac: token (32 bytes), then lines "look N" / "next N" / "prev N".
+// Security: the phone must first send the 32-char token from ~/.config/deskcast/token or it's dropped.
+// Capture only runs while an approved phone is connected. Found via Bonjour (_ardesk._tcp).
+import AppKit
+import Carbon.HIToolbox
 import ScreenCaptureKit
 import CoreImage
 import Network
 
-// One capture: the display (sid 0) or one app's window.
+let streams = 3
+let cfgPath = NSHomeDirectory() + "/.config/deskcast/windows"
+
 final class Feed: NSObject, SCStreamOutput {
-    let sid: UInt8, cast: Cast
+    let sid: UInt8
     var stream: SCStream?, busy = false
-    init(_ sid: UInt8, _ cast: Cast) { self.sid = sid; self.cast = cast }
+    var title = "Whole screen"
+    init(_ sid: UInt8) { self.sid = sid }
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, !cast.clients.isEmpty, !busy, let px = sb.imageBuffer else { return }
         guard let jpg = cast.ci.jpegRepresentation(of: CIImage(cvPixelBuffer: px), colorSpace: CGColorSpaceCreateDeviceRGB(),
                                               options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.6]) else { return }
-        var len = UInt32(jpg.count).bigEndian
-        let packet = Data([sid]) + Data(bytes: &len, count: 4) + jpg
         busy = true   // drop frames while the last one is still sending (no lag build-up)
-        let g = DispatchGroup()
-        for c in cast.clients { g.enter(); c.send(content: packet, completion: .contentProcessed { _ in g.leave() }) }
-        g.notify(queue: cast.q) { self.busy = false }
+        cast.broadcast(sid, jpg) { self.busy = false }
     }
 }
 
@@ -32,46 +34,110 @@ final class Cast {
     let ci = CIContext()
     let q = DispatchQueue(label: "cast")
     var feeds: [Feed] = []
+    var looked = 0          // stream the phone is looking at
+    var targets: [String] = (try? String(contentsOfFile: cfgPath, encoding: .utf8))?
+        .split(separator: "\n", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) } ?? []
+
+    func broadcast(_ sid: UInt8, _ body: Data, done: (() -> Void)? = nil) {
+        var len = UInt32(body.count).bigEndian
+        let packet = Data([sid]) + Data(bytes: &len, count: 4) + body
+        let g = DispatchGroup()
+        for c in clients { g.enter(); c.send(content: packet, completion: .contentProcessed { _ in g.leave() }) }
+        g.notify(queue: q) { done?() }
+    }
+    func sendTitles() { for f in feeds { broadcast(0x80 + f.sid, Data(f.title.utf8)) } }
 
     func clientsChanged() {   // on q
         if !clients.isEmpty, feeds.isEmpty { Task { await self.startAll() } }
+        else if !clients.isEmpty { sendTitles() }
         if clients.isEmpty, !feeds.isEmpty {
             let old = feeds; feeds = []
             Task { for f in old { try? await f.stream?.stopCapture() } }
             print("idle: capture stopped")
         }
     }
+    // everything worth showing: whole screen first, then normal app windows
+    func choices() async -> (SCDisplay?, [SCWindow]) {
+        guard let c = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false) else { return (nil, []) }
+        let ws = c.windows.filter { $0.windowLayer == 0 && $0.frame.width > 200 && $0.frame.height > 150
+            && ($0.owningApplication?.applicationName ?? "") != "" && $0.owningApplication?.bundleIdentifier != Bundle.main.bundleIdentifier }
+        return (c.displays.first, ws)
+    }
+    func filter(for target: String, _ d: SCDisplay?, _ ws: [SCWindow]) -> (SCContentFilter, CGSize, String)? {
+        if target != "screen", !target.isEmpty,
+           let w = ws.first(where: { $0.owningApplication?.applicationName == target && $0.isOnScreen }) ?? ws.first(where: { $0.owningApplication?.applicationName.localizedCaseInsensitiveContains(target) == true }) {
+            return (SCContentFilter(desktopIndependentWindow: w), w.frame.size, w.owningApplication?.applicationName ?? target)
+        }
+        guard let d else { return nil }
+        return (SCContentFilter(display: d, excludingWindows: []), CGSize(width: d.width, height: d.height), "Whole screen")
+    }
+    func config(_ size: CGSize) -> SCStreamConfiguration {
+        let cfg = SCStreamConfiguration()
+        // retina ×2, long side capped at 1600 px: sharp enough to read, small enough for Wi-Fi
+        let k = min(2, 1600 / Double(max(size.width, size.height)))
+        cfg.width = Int(size.width * k); cfg.height = Int(size.height * k)
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: 10)
+        cfg.showsCursor = true
+        return cfg
+    }
     func startAll() async {
-        let apps = ((try? String(contentsOfFile: NSHomeDirectory() + "/.config/deskcast/windows", encoding: .utf8)) ?? "")
-            .split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false) else { print("capture failed: no permission?"); return }
+        let (d, ws) = await choices()
         var made: [Feed] = []
-        for (i, app) in ([nil] + apps.map { Optional($0) }).enumerated() {
-            let f = Feed(UInt8(i), self)
-            let cfg = SCStreamConfiguration(), filter: SCContentFilter
-            if let app {
-                guard let w = content.windows.first(where: { $0.owningApplication?.applicationName.localizedCaseInsensitiveContains(app) == true && $0.frame.width > 200 && $0.isOnScreen })
-                        ?? content.windows.first(where: { $0.owningApplication?.applicationName.localizedCaseInsensitiveContains(app) == true && $0.frame.width > 200 })
-                else { print("window \(i): no \(app) window open"); continue }
-                filter = SCContentFilter(desktopIndependentWindow: w)
-                cfg.width = Int(w.frame.width * 2); cfg.height = Int(w.frame.height * 2)
-                print("window \(i): \(w.owningApplication?.applicationName ?? "") — \(w.title ?? "")")
-            } else {
-                guard let d = content.displays.first else { continue }
-                filter = SCContentFilter(display: d, excludingWindows: [])
-                cfg.width = d.width * 2; cfg.height = d.height * 2
-                print("stream 0: display \(d.width)×\(d.height)")
-            }
-            // cap the long side at 1600 px: sharp enough to read, small enough for Wi-Fi
-            let k = min(1, 1600 / Double(max(cfg.width, cfg.height)))
-            cfg.width = Int(Double(cfg.width) * k); cfg.height = Int(Double(cfg.height) * k)
-            cfg.minimumFrameInterval = CMTime(value: 1, timescale: 10)
-            cfg.showsCursor = true
-            let s = SCStream(filter: filter, configuration: cfg, delegate: nil)
-            do { try s.addStreamOutput(f, type: .screen, sampleHandlerQueue: q); try await s.startCapture(); f.stream = s; made.append(f) }
+        for i in 0..<streams {
+            let t = i < targets.count ? targets[i] : (i == 0 ? "screen" : "")
+            guard let (flt, size, name) = filter(for: t, d, ws) else { print("capture failed: no permission?"); return }
+            let f = Feed(UInt8(i)); f.title = name
+            let s = SCStream(filter: flt, configuration: config(size), delegate: nil)
+            do { try s.addStreamOutput(f, type: .screen, sampleHandlerQueue: q); try await s.startCapture(); f.stream = s; made.append(f); print("stream \(i): \(name)") }
             catch { print("stream \(i) failed: \(error.localizedDescription)") }
         }
-        q.async { if self.clients.isEmpty { Task { for f in made { try? await f.stream?.stopCapture() } } } else { self.feeds = made } }
+        let ready = made
+        q.async {
+            if self.clients.isEmpty { Task { for f in ready { try? await f.stream?.stopCapture() } } }
+            else { self.feeds = ready; self.sendTitles() }
+        }
+    }
+    // point stream sid at a new target (app name or "screen"), remember it, tell the phone
+    func retarget(_ sid: Int, to target: String) async {
+        let (d, ws) = await choices()
+        guard let (flt, size, name) = filter(for: target, d, ws) else { return }
+        guard let f = q.sync(execute: { feeds.first { Int($0.sid) == sid } }) else { return }
+        try? await f.stream?.updateContentFilter(flt)
+        try? await f.stream?.updateConfiguration(config(size))
+        q.async {
+            f.title = name
+            while self.targets.count < streams { self.targets.append("") }
+            self.targets[sid] = name == "Whole screen" ? "screen" : name
+            try? self.targets.joined(separator: "\n").write(toFile: cfgPath, atomically: true, encoding: .utf8)
+            self.sendTitles()
+            print("stream \(sid) → \(name)")
+        }
+    }
+    func step(_ sid: Int, _ dir: Int) async {
+        let (_, ws) = await choices()
+        var names: [String] = ["screen"]
+        for w in ws { if let n = w.owningApplication?.applicationName, !names.contains(n) { names.append(n) } }
+        let cur = q.sync { sid < targets.count && !targets[sid].isEmpty ? targets[sid] : "screen" }
+        let i = names.firstIndex(of: cur) ?? 0
+        await retarget(sid, to: names[(i + dir + names.count) % names.count])
+    }
+    func handle(_ line: String) {
+        let p = line.split(separator: " "); guard p.count == 2, let sid = Int(p[1]), sid >= 0, sid < streams else { return }
+        switch p[0] {
+        case "look": looked = sid
+        case "next": Task { await self.step(sid, 1) }
+        case "prev": Task { await self.step(sid, -1) }
+        default: break
+        }
+    }
+    func read(_ c: NWConnection, _ buf: Data = Data()) {
+        c.receive(minimumIncompleteLength: 1, maximumLength: 256) { data, _, done, err in
+            var b = buf + (data ?? Data())
+            while let nl = b.firstIndex(of: 10) {
+                self.handle(String(decoding: b[b.startIndex..<nl], as: UTF8.self)); b = Data(b[(nl + 1)...])
+            }
+            if err == nil, !done, b.count < 1024 { self.read(c, b) }
+        }
     }
 }
 
@@ -86,10 +152,9 @@ listener.newConnectionHandler = { c in
     c.stateUpdateHandler = { st in
         switch st {
         case .ready:
-            // first 32 bytes must be the token
             c.receive(minimumIncompleteLength: 32, maximumLength: 32) { data, _, _, _ in
                 guard let data, String(decoding: data, as: UTF8.self) == token else { print("rejected a connection (bad token)"); c.cancel(); return }
-                cast.clients.append(c); print("phone connected"); cast.clientsChanged()
+                cast.clients.append(c); print("phone connected"); cast.clientsChanged(); cast.read(c)
             }
         case .failed, .cancelled:
             cast.q.async { if cast.clients.contains(where: { $0 === c }) { cast.clients.removeAll { $0 === c }; print("phone left"); cast.clientsChanged() } }
@@ -99,5 +164,21 @@ listener.newConnectionHandler = { c in
     c.start(queue: cast.q)
 }
 listener.start(queue: cast.q)
-print("ready: waiting for AR Desk (capture starts when the phone connects)")
-dispatchMain()
+
+// ⌃⌥⌘T: throw the front window onto the card the phone is looking at
+var hk: EventHotKeyRef?
+var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
+    guard let app = NSWorkspace.shared.frontmostApplication?.localizedName else { return noErr }
+    let sid = cast.q.sync { cast.clients.isEmpty ? -1 : cast.looked }
+    guard sid >= 0 else { print("throw: no phone connected"); return noErr }
+    Task { await cast.retarget(sid, to: app) }
+    NSSound(named: "Tink")?.play()
+    return noErr
+}, 1, &spec, nil, nil)
+RegisterEventHotKey(UInt32(kVK_ANSI_T), UInt32(controlKey | optionKey | cmdKey), EventHotKeyID(signature: 0x64736b63, id: 1), GetApplicationEventTarget(), 0, &hk)
+
+print("ready: waiting for AR Desk (capture starts when the phone connects); ⌃⌥⌘T throws the front window")
+let app = NSApplication.shared
+app.setActivationPolicy(.prohibited)
+app.run()
