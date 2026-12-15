@@ -23,6 +23,7 @@ final class Model: ObservableObject {
     static var no4K = false                          // set if 4K + occlusion can't run together
     static var imageAspect: CGFloat = 0.75          // camera image width/height in portrait (0.5625 at 4K)
     weak var view: ARSCNView?
+    var generation = 0                              // bumps on every restart so old card nodes get cleared
 }
 
 struct ContentView: View {
@@ -106,6 +107,7 @@ func cardImage(_ img: CIImage) -> CGImage? {
 
 func restart(_ model: Model) {
     guard let view = model.view else { return }
+    model.generation += 1
     let refs: [ARReferenceImage] = model.cards.compactMap { i in
         guard let cg = UIImage(contentsOfFile: Model.url(i).path)?.cgImage else { return nil }
         let r = ARReferenceImage(cg, orientation: .up, physicalWidth: Model.cardWidth)
@@ -150,7 +152,6 @@ struct ARContainer: UIViewRepresentable {
     final class Coord: NSObject, ARSCNViewDelegate, ARSessionDelegate {
         let model: Model
         init(_ m: Model) { model = m }
-        var nodes: [UUID: SCNNode] = [:]
         var chart: SCNNode?
         var lastHand: TimeInterval = 0
         var pinchX: CGFloat?
@@ -197,45 +198,116 @@ struct ARContainer: UIViewRepresentable {
             DispatchQueue.main.async { self.model.status = "Let go" }
         }
 
-        // Panels stay where their card is. They only hide on evidence the card isn't there:
-        // the card's spot is clearly in view, the phone is steady, and the pixels there don't look
-        // like that card (moved away, put away, flipped over). Blur or looking away never hides them.
+        // Each card's panel lives in its own node in world space. Three things move or hide it:
+        // 1. ARKit's image tracking (when it sees the card well) sets its exact pose.
+        // 2. Our own finder: Vision finds card-shaped rectangles (even small, far ones), a pixel match
+        //    says which card each is, and a raycast onto the desk places it. Position only; rotation kept.
+        // 3. Presence check: the spot is in view, the phone is steady, and the pixels there don't look
+        //    like the card → hide after 1 s. Blur or looking away never hides a panel.
         var refThumbs: [String: [Float]] = [:]
-        var absentSince: [UUID: TimeInterval] = [:]
+        var cardNodes: [String: SCNNode] = [:]
+        var gen = -1
+        var absentSince: [String: TimeInterval] = [:]
         var lastCheck: TimeInterval = 0
         var lastForward: simd_float3?
         let ci = CIContext()
+        let rectReq: VNDetectRectanglesRequest = {
+            let r = VNDetectRectanglesRequest()
+            r.minimumAspectRatio = 0.55; r.maximumAspectRatio = 0.85   // card ≈ 0.71
+            r.minimumSize = 0.03; r.minimumConfidence = 0.5; r.maximumObservations = 8
+            return r
+        }()
+
+        func cardNode(_ name: String) -> SCNNode {
+            if let n = cardNodes[name] { return n }
+            let n = makeCardNode(name)
+            n.isHidden = true
+            model.view?.scene.rootNode.addChildNode(n)
+            cardNodes[name] = n
+            return n
+        }
 
         func checkPresence(_ frame: ARFrame) {
-            guard frame.timestamp - lastCheck > 0.2, let view = model.view else { return }
+            guard let view = model.view else { return }
+            if gen != model.generation {   // restarted: drop old nodes (cards may be re-taught)
+                gen = model.generation
+                cardNodes.values.forEach { $0.removeFromParentNode() }
+                cardNodes = [:]; refThumbs = [:]; absentSince = [:]; chart = nil
+            }
+            var seen = Set<String>()
+            // 1. ARKit tracking, every frame
+            for case let a as ARImageAnchor in frame.anchors where a.isTracked {
+                guard let name = a.referenceImage.name else { continue }
+                let n = cardNode(name)
+                n.simdTransform = a.transform
+                seen.insert(name); absentSince[name] = nil; show(n, true)
+            }
+            guard frame.timestamp - lastCheck > 0.2 else { return }
             lastCheck = frame.timestamp
+            let img = CIImage(cvPixelBuffer: frame.capturedImage)
+            let W = img.extent.width, H = img.extent.height
+            let names = model.cards.map { "\($0)" }
+
+            // 2. our own finder for cards ARKit isn't tracking right now
+            let missing = names.filter { !seen.contains($0) }
+            if !missing.isEmpty {
+                try? VNImageRequestHandler(cvPixelBuffer: frame.capturedImage, orientation: .up).perform([rectReq])
+                var taken = Set<Int>()
+                for name in missing {
+                    guard let ref = refThumb(name) else { continue }
+                    var best: (k: Int, score: Float, r: VNRectangleObservation)?
+                    for (k, r) in (rectReq.results ?? []).enumerated() where !taken.contains(k) {
+                        func pt(_ p: CGPoint) -> CIVector { CIVector(x: p.x * W, y: p.y * H) }
+                        guard var out = CIFilter(name: "CIPerspectiveCorrection", parameters: [kCIInputImageKey: img,
+                            "inputTopLeft": pt(r.topLeft), "inputTopRight": pt(r.topRight),
+                            "inputBottomLeft": pt(r.bottomLeft), "inputBottomRight": pt(r.bottomRight)])?.outputImage else { continue }
+                        if out.extent.width > out.extent.height { out = out.oriented(.right) }
+                        guard let t = thumb(out) else { continue }
+                        let score = max(ncc(t, ref), ncc(Array(t.reversed()), ref))   // either way up
+                        if score > (best?.score ?? 0.5) { best = (k, score, r) }   // ponytail: 0.5 match threshold, tune
+                    }
+                    guard let best else { continue }
+                    let c = CGPoint(x: best.r.boundingBox.midX, y: 1 - best.r.boundingBox.midY)   // image coords, top-left origin
+                    let q = frame.raycastQuery(from: c, allowing: .estimatedPlane, alignment: .horizontal)
+                    guard let hit = view.session.raycast(q).first else { continue }
+                    taken.insert(best.k)
+                    let n = cardNode(name)
+                    if n.isHidden && n.simdPosition == .zero {
+                        // first sighting: lay it flat, top edge facing away from you
+                        n.simdTransform = hit.worldTransform
+                        let toCam = frame.camera.transform.columns.3 - hit.worldTransform.columns.3
+                        n.simdEulerAngles = simd_float3(0, atan2(toCam.x, toCam.z), 0)
+                    }
+                    n.simdPosition = simd_make_float3(hit.worldTransform.columns.3)
+                    seen.insert(name); absentSince[name] = nil; show(n, true)
+                }
+            }
+
+            // 3. presence check for shown cards nobody found this round
             let fwd = -simd_make_float3(frame.camera.transform.columns.2)
             defer { lastForward = fwd }
             guard let lf = lastForward, acos(min(1, simd_dot(fwd, lf))) < 0.05,   // steady: < ~3° turn per 0.2 s
                   case .normal = frame.camera.trackingState else { return }
-            let img = CIImage(cvPixelBuffer: frame.capturedImage)
-            let W = img.extent.width, H = img.extent.height
-            for case let a as ARImageAnchor in frame.anchors {
-                guard let name = a.referenceImage.name, let node = view.node(for: a) else { continue }
-                if a.isTracked { absentSince[a.identifier] = nil; show(node, true); continue }
-                let w = Float(a.referenceImage.physicalSize.width) / 2, h = Float(a.referenceImage.physicalSize.height) / 2
+            for name in names where !seen.contains(name) {
+                guard let node = cardNodes[name], !node.isHidden, let ref = refThumb(name) else { continue }
+                let w = Float(Model.cardWidth) / 2, h = w * 88 / 63
                 // card corners (image top = -z), projected into the camera image (CI is y-up)
                 let pts = [(-w, -h), (w, -h), (-w, h), (w, h)].map { (x, z) -> CGPoint in
-                    let world = a.transform * simd_float4(x, 0, z, 1)
+                    let world = node.simdTransform * simd_float4(x, 0, z, 1)
                     let p = frame.camera.projectPoint(simd_make_float3(world), orientation: .landscapeRight, viewportSize: CGSize(width: W, height: H))
                     return CGPoint(x: p.x, y: H - p.y)
                 }
                 let inView = pts.allSatisfy { $0.x > 0 && $0.x < W && $0.y > 0 && $0.y < H }
                 let big = hypot(pts[0].x - pts[3].x, pts[0].y - pts[3].y) > 120
-                guard inView, big else { absentSince[a.identifier] = nil; continue }   // can't judge: keep it as is
+                guard inView, big else { absentSince[name] = nil; continue }   // can't judge: keep it as is
                 let f = CIFilter(name: "CIPerspectiveCorrection", parameters: [kCIInputImageKey: img,
                     "inputTopLeft": CIVector(cgPoint: pts[0]), "inputTopRight": CIVector(cgPoint: pts[1]),
                     "inputBottomLeft": CIVector(cgPoint: pts[2]), "inputBottomRight": CIVector(cgPoint: pts[3])])
-                guard let out = f?.outputImage, let seen = thumb(out), let ref = refThumb(name) else { continue }
-                if ncc(seen, ref) > 0.45 { absentSince[a.identifier] = nil; show(node, true) }  // ponytail: 0.45 threshold, tune on real cards
+                guard let out = f?.outputImage, let t = thumb(out) else { continue }
+                if max(ncc(t, ref), ncc(Array(t.reversed()), ref)) > 0.45 { absentSince[name] = nil }
                 else {
-                    let since = absentSince[a.identifier] ?? frame.timestamp
-                    absentSince[a.identifier] = since
+                    let since = absentSince[name] ?? frame.timestamp
+                    absentSince[name] = since
                     if frame.timestamp - since > 1.0 { show(node, false) }
                 }
             }
@@ -271,10 +343,9 @@ struct ARContainer: UIViewRepresentable {
             return da > 0 && db > 0 ? num / (da * db).squareRoot() : 0
         }
 
-        func renderer(_ r: SCNSceneRenderer, nodeFor anchor: ARAnchor) -> SCNNode? {
-            guard let a = anchor as? ARImageAnchor else { return nil }
+        func makeCardNode(_ name: String) -> SCNNode {
             let node = SCNNode()
-            let size = a.referenceImage.physicalSize
+            let size = CGSize(width: Model.cardWidth, height: Model.cardWidth * 88 / 63)
 
             // teal outline hugging the card
             let outline = SCNPlane(width: size.width * 1.06, height: size.height * 1.06)
@@ -282,12 +353,12 @@ struct ARContainer: UIViewRepresentable {
             let o = SCNNode(geometry: outline); o.eulerAngles.x = -.pi / 2
             node.addChildNode(o)
 
-            // panel standing up behind the card's top edge, showing a live graph
+            // panel standing up behind the card's top edge
             let pw: CGFloat = 0.14, ph: CGFloat = 0.09
             let panel = SCNPlane(width: pw, height: ph)
             panel.cornerRadius = 0.006
             let m = panel.firstMaterial!
-            let i = Int(a.referenceImage.name ?? "0") ?? 0
+            let i = Int(name) ?? 0
             m.diffuse.contents = Panel.all[i % Panel.all.count].scene()
             m.diffuse.contentsTransform = SCNMatrix4Translate(SCNMatrix4MakeScale(1, -1, 1), 0, 1, 0) // SpriteKit is y-up
             m.isDoubleSided = true
@@ -296,16 +367,10 @@ struct ARContainer: UIViewRepresentable {
             p.position = SCNVector3(0, Float(ph / 2) + 0.005, -Float(size.height / 2) - 0.01)
             // card 1 = a real 3D chart standing on the card; the rest = flat panels
             if i % Panel.all.count == 0 { let c = Chart3D.node(); chart = c; node.addChildNode(c) } else { node.addChildNode(p) }
-
-            nodes[a.identifier] = node
-            refThumbs[a.referenceImage.name ?? ""] = nil   // card may have been re-taught
-            DispatchQueue.main.async { self.model.status = "Pinned ✓" }
+            refThumbs[name] = nil   // card may have been re-taught
             return node
         }
 
-        func renderer(_ r: SCNSceneRenderer, didUpdate node: SCNNode, for anchor: ARAnchor) {
-            _ = node
-        }
     }
 }
 
