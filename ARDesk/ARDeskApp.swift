@@ -2,6 +2,7 @@ import SwiftUI
 import ARKit
 import SceneKit
 import SpriteKit
+import EventKit
 
 @main
 struct ARDeskApp: App {
@@ -149,7 +150,8 @@ struct ARContainer: UIViewRepresentable {
             m.lightingModel = .constant
             let p = SCNNode(geometry: panel)
             p.position = SCNVector3(0, Float(ph / 2) + 0.005, -Float(size.height / 2) - 0.01)
-            node.addChildNode(p)
+            // card 1 = a real 3D chart standing on the card; the rest = flat panels
+            node.addChildNode(i % Panel.all.count == 0 ? Chart3D.node() : p)
 
             nodes[a.identifier] = node
             DispatchQueue.main.async { self.model.status = "Pinned ✓" }
@@ -210,6 +212,7 @@ struct Panel {
     ]
     func scene() -> SKScene {
         if lines.isEmpty { return GraphScene(size: CGSize(width: 700, height: 450)) }
+        if name == "Calendar" { return CalendarScene(size: CGSize(width: 700, height: 450)) }
         let s = SKScene(size: CGSize(width: 700, height: 450))
         s.backgroundColor = UIColor(white: 1, alpha: 0.92)
         let ink = UIColor(red: 0.09, green: 0.09, blue: 0.11, alpha: 1)
@@ -224,5 +227,77 @@ struct Panel {
             s.addChild(n)
         }
         return s
+    }
+}
+
+// 3D bar chart (sample data) sitting on the card. Real geometry, so you can walk around it.
+enum Chart3D {
+    static let data: [[Float]] = [[0.3, 0.5, 0.4, 0.8], [0.2, 0.6, 0.5, 0.7], [0.4, 0.3, 0.7, 0.9]]  // ponytail: sample, swap for real data
+    static func node() -> SCNNode {
+        let root = SCNNode()
+        let teal = UIColor(red: 0.06, green: 0.46, blue: 0.43, alpha: 1)
+        let colors = [teal, UIColor(red: 0.49, green: 0.83, blue: 0.99, alpha: 1), UIColor(red: 0.77, green: 0.71, blue: 0.99, alpha: 1)]
+        let gap: Float = 0.016, w: CGFloat = 0.011, maxH: Float = 0.08
+        let base = SCNBox(width: 0.075, height: 0.002, length: 0.06, chamferRadius: 0.002)
+        base.firstMaterial?.diffuse.contents = UIColor(white: 1, alpha: 0.85)
+        let b = SCNNode(geometry: base); b.position.y = 0.001
+        root.addChildNode(b)
+        for (r, row) in data.enumerated() {
+            for (c, v) in row.enumerated() {
+                let h = CGFloat(v * maxH)
+                let box = SCNBox(width: w, height: h, length: w, chamferRadius: 0.001)
+                box.firstMaterial?.diffuse.contents = colors[r]
+                box.firstMaterial?.lightingModel = .physicallyBased
+                let n = SCNNode(geometry: box)
+                n.position = SCNVector3(Float(c) * gap - 1.5 * gap, Float(h / 2) + 0.002, Float(r) * gap - gap)
+                root.addChildNode(n)
+            }
+        }
+        root.runAction(.repeatForever(.rotateBy(x: 0, y: .pi * 2, z: 0, duration: 20)))  // slow turn until pinch lands
+        return root
+    }
+}
+
+// Today's and tomorrow's events from the iPhone calendar.
+final class CalendarScene: SKScene {
+    let store = EKEventStore()
+    var last: TimeInterval = -100
+    var labels: [SKLabelNode] = []
+
+    override init(size: CGSize) {
+        super.init(size: size)
+        backgroundColor = UIColor(white: 1, alpha: 0.92)
+        let title = SKLabelNode(text: "Calendar")
+        title.fontName = "HelveticaNeue-Bold"; title.fontSize = 44
+        title.fontColor = UIColor(red: 0.06, green: 0.46, blue: 0.43, alpha: 1)
+        title.horizontalAlignmentMode = .left; title.position = CGPoint(x: 30, y: 370)
+        addChild(title)
+        for k in 0..<4 {
+            let n = SKLabelNode(text: k == 0 ? "Loading…" : "")
+            n.fontName = "HelveticaNeue-Medium"; n.fontSize = 32
+            n.fontColor = UIColor(red: 0.09, green: 0.09, blue: 0.11, alpha: 1)
+            n.horizontalAlignmentMode = .left; n.position = CGPoint(x: 30, y: 290 - CGFloat(k) * 72)
+            addChild(n); labels.append(n)
+        }
+        store.requestFullAccessToEvents { ok, _ in
+            if !ok { DispatchQueue.main.async { self.labels[0].text = "Allow calendar in Settings" } }
+            else { self.last = -100 }
+        }
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func update(_ t: TimeInterval) {
+        guard t - last > 60 else { return }
+        last = t
+        guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else { return }
+        let now = Date(), cal = Calendar.current
+        let end = cal.date(byAdding: .day, value: 2, to: cal.startOfDay(for: now))!
+        let events = store.events(matching: store.predicateForEvents(withStart: now, end: end, calendars: nil))
+            .filter { !$0.isAllDay }.sorted { $0.startDate < $1.startDate }.prefix(4)
+        let f = DateFormatter(); f.dateFormat = "EEE h:mm a"
+        for (k, l) in labels.enumerated() {
+            if k < events.count { let e = events[events.index(events.startIndex, offsetBy: k)]; l.text = "\(f.string(from: e.startDate))  \(e.title ?? "")" }
+            else { l.text = k == 0 && events.isEmpty ? "Nothing coming up" : "" }
+        }
     }
 }

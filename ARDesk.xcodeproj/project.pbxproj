@@ -171,6 +171,7 @@
 				DEVELOPMENT_TEAM = FNS5TTSTSH;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "AR Desk";
+				INFOPLIST_KEY_NSCalendarsFullAccessUsageDescription = "The calendar card shows your next events.";
 				INFOPLIST_KEY_NSCameraUsageDescription = "The camera finds your card and pins panels to it.";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UIRequiredDeviceCapabilities = arkit;
@@ -258,6 +259,7 @@
 				DEVELOPMENT_TEAM = FNS5TTSTSH;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "AR Desk";
+				INFOPLIST_KEY_NSCalendarsFullAccessUsageDescription = "The calendar card shows your next events.";
 				INFOPLIST_KEY_NSCameraUsageDescription = "The camera finds your card and pins panels to it.";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UIRequiredDeviceCapabilities = arkit;

@@ -19,4 +19,5 @@ targets:
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
         INFOPLIST_KEY_CFBundleDisplayName: "AR Desk"
+        INFOPLIST_KEY_NSCalendarsFullAccessUsageDescription: "The calendar card shows your next events."
         SWIFT_VERSION: "5.0"
