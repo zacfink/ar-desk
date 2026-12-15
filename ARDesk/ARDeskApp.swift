@@ -19,7 +19,8 @@ final class Model: ObservableObject {
     static let maxCards = 4
     static func url(_ i: Int) -> URL { dir.appendingPathComponent("card\(i).png") }
     static func savedCards() -> [Int] { (0..<maxCards).filter { FileManager.default.fileExists(atPath: url($0).path) } }
-    static let cardWidth: CGFloat = 0.0635          // poker card, metres. ponytail: fixed size, measure if tracking scale looks off
+    static let cardWidth: CGFloat = 0.0635          // poker card, metres. ponytail: assumed, set to Zac's measured card width
+    static var imageAspect: CGFloat = 0.75          // camera image width/height in portrait (0.5625 at 4K)
     weak var view: ARSCNView?
 }
 
@@ -31,7 +32,7 @@ struct ContentView: View {
                 ARContainer(model: model)
                 if model.teaching {
                     // frame showing what gets captured (centre 50% of the camera image's width)
-                    let shown = max(geo.size.width, geo.size.height * 0.75)
+                    let shown = max(geo.size.width, geo.size.height * Model.imageAspect)
                     let w = shown * 0.5
                     RoundedRectangle(cornerRadius: 10).stroke(.white, lineWidth: 3)
                         .frame(width: w, height: w * 88 / 63)
@@ -70,14 +71,36 @@ func capture(_ model: Model) {
     guard let frame = model.view?.session.currentFrame else { return }
     let img = CIImage(cvPixelBuffer: frame.capturedImage).oriented(.right)   // upright for portrait
     let e = img.extent
-    let w = e.width * 0.5, h = w * 88 / 63
-    let crop = CGRect(x: e.midX - w / 2, y: e.midY - h / 2, width: w, height: h)
-    guard let cg = CIContext().createCGImage(img.cropped(to: crop), from: crop) else { return }
+    guard let cg = cardImage(img) ?? {
+        // no card edges found: fall back to the frame box
+        let w = e.width * 0.5, h = w * 88 / 63
+        let crop = CGRect(x: e.midX - w / 2, y: e.midY - h / 2, width: w, height: h)
+        return CIContext().createCGImage(img.cropped(to: crop), from: crop)
+    }() else { return }
     guard let slot = (0..<Model.maxCards).first(where: { !model.cards.contains($0) }) else { return }
     try? UIImage(cgImage: cg).pngData()?.write(to: Model.url(slot))
     model.cards = Model.savedCards()
     model.teaching = false
     restart(model)
+}
+
+// Find the card's exact edges, straighten it, and return just the card (portrait).
+func cardImage(_ img: CIImage) -> CGImage? {
+    let req = VNDetectRectanglesRequest()
+    req.minimumAspectRatio = 0.55; req.maximumAspectRatio = 0.85   // card ≈ 0.71
+    req.minimumSize = 0.15; req.minimumConfidence = 0.6; req.maximumObservations = 5
+    try? VNImageRequestHandler(ciImage: img).perform([req])
+    let e = img.extent
+    guard let r = req.results?.max(by: { $0.boundingBox.width * $0.boundingBox.height < $1.boundingBox.width * $1.boundingBox.height })
+    else { return nil }
+    func pt(_ p: CGPoint) -> CIVector { CIVector(x: e.minX + p.x * e.width, y: e.minY + p.y * e.height) }
+    guard var out = CIFilter(name: "CIPerspectiveCorrection", parameters: [kCIInputImageKey: img,
+        "inputTopLeft": pt(r.topLeft), "inputTopRight": pt(r.topRight),
+        "inputBottomLeft": pt(r.bottomLeft), "inputBottomRight": pt(r.bottomRight)])?.outputImage else { return nil }
+    if out.extent.width > out.extent.height { out = out.oriented(.right) }   // keep it portrait
+    // trim 2% so no desk shows at the edges
+    let x = out.extent.insetBy(dx: out.extent.width * 0.02, dy: out.extent.height * 0.02)
+    return CIContext().createCGImage(out.cropped(to: x), from: x)
 }
 
 func restart(_ model: Model) {
@@ -91,6 +114,11 @@ func restart(_ model: Model) {
     // World tracking keeps panels where cards were when a card blurs out of recognition;
     // tracked images still follow cards that move.
     let c = ARWorldTrackingConfiguration()
+    // 4K camera feed: more pixels on small, far-away cards
+    if let f = ARWorldTrackingConfiguration.recommendedVideoFormatFor4KResolution {
+        c.videoFormat = f
+        Model.imageAspect = f.imageResolution.height / f.imageResolution.width
+    }
     c.detectionImages = Set(refs)
     c.maximumNumberOfTrackedImages = Model.maxCards
     view.session.run(c, options: [.resetTracking, .removeExistingAnchors])
