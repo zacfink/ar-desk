@@ -1,4 +1,5 @@
 import SwiftUI
+import ReplayKit
 import ARKit
 import SceneKit
 import SpriteKit
@@ -24,6 +25,10 @@ final class Model: ObservableObject {
     @Published var teachingJoker = false
     @Published var jokerShown = false
     var saveSetup: (() -> Void)?
+    var saveMap: (() -> Void)?
+    @Published var recording = false
+    static let mapURL = dir.appendingPathComponent("room.worldmap")
+    static var mapLoaded = false
     static func savedCards() -> [Int] { (0..<maxCards).filter { FileManager.default.fileExists(atPath: url($0).path) } }
     static let cardWidth: CGFloat = 0.0635          // poker card, metres. ponytail: assumed, set to Zac's measured card width
     @Published var fixedFocus = UserDefaults.standard.bool(forKey: "fixedFocus")
@@ -40,7 +45,19 @@ final class Model: ObservableObject {
 struct ContentView: View {
     @StateObject var model = Model()
     @AppStorage("seenHelp") var seenHelp = false
+    @Environment(\.scenePhase) var phase
     var body: some View {
+        content
+            .onChange(of: phase) { _, p in if p != .active { model.saveMap?() } }
+            .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
+                // heat guard: 4K + LiDAR + Vision run hot; drop to 1080p without losing your panels
+                let t = ProcessInfo.processInfo.thermalState
+                if (t == .serious || t == .critical), !Model.no4K {
+                    Model.no4K = true; restart(model, reset: false); model.status = "Phone is hot: lower resolution"
+                }
+            }
+    }
+    var content: some View {
         GeometryReader { geo in
             ZStack {
                 ARContainer(model: model)
@@ -55,6 +72,10 @@ struct ContentView: View {
                 if !seenHelp { help }
                 VStack {
                     HStack {
+                        // record the AR view (for the demo video); saved via the share sheet when you stop
+                        Button(model.recording ? "■ Stop" : "● Rec") { toggleRecording(model) }
+                            .font(.footnote.bold()).padding(.horizontal, 14).padding(.vertical, 8)
+                            .background(model.recording ? Color.red : Color.black.opacity(0.5), in: Capsule()).foregroundStyle(.white)
                         Spacer()
                         Button(model.locked ? "Locked" : "Follow") {
                             model.locked.toggle()
@@ -120,6 +141,27 @@ extension ContentView {
     }
 }
 
+func toggleRecording(_ model: Model) {
+    let r = RPScreenRecorder.shared()
+    if model.recording {
+        r.stopRecording { preview, _ in
+            DispatchQueue.main.async {
+                model.recording = false
+                guard let preview, let root = UIApplication.shared.connectedScenes.compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first?.rootViewController else { return }
+                preview.previewControllerDelegate = PreviewCloser.shared
+                root.present(preview, animated: true)
+            }
+        }
+    } else {
+        r.isMicrophoneEnabled = false
+        r.startRecording { err in DispatchQueue.main.async { model.recording = err == nil } }
+    }
+}
+final class PreviewCloser: NSObject, RPPreviewViewControllerDelegate {
+    static let shared = PreviewCloser()
+    func previewControllerDidFinish(_ c: RPPreviewViewController) { c.dismiss(animated: true) }
+}
+
 func pill(_ t: String, dim: Bool = false, _ a: @escaping () -> Void) -> some View {
     Button(t, action: a).font(.title3.bold()).padding(.horizontal, 24).padding(.vertical, 14)
         .background(dim ? Color.black.opacity(0.5) : Color(red: 0.06, green: 0.46, blue: 0.43), in: Capsule()).foregroundStyle(.white)
@@ -166,9 +208,9 @@ func cardImage(_ img: CIImage) -> CGImage? {
     return CIContext().createCGImage(out.cropped(to: x), from: x)
 }
 
-func restart(_ model: Model) {
+func restart(_ model: Model, reset: Bool = true) {
     guard let view = model.view else { return }
-    model.generation += 1
+    if reset { model.generation += 1 }
     let refs: [ARReferenceImage] = model.cards.compactMap { i in
         guard let cg = UIImage(contentsOfFile: Model.url(i).path)?.cgImage else { return nil }
         let r = ARReferenceImage(cg, orientation: .up, physicalWidth: Model.cardWidth)
@@ -199,7 +241,18 @@ func restart(_ model: Model) {
     }
     c.detectionImages = Set(all)
     c.maximumNumberOfTrackedImages = Model.maxCards + 1
-    view.session.run(c, options: [.resetTracking, .removeExistingAnchors])
+    // Remember the room: on first launch, start from the saved map so locked panels come back in place
+    if !Model.mapLoaded, reset {
+        Model.mapLoaded = true
+        if let d = try? Data(contentsOf: Model.mapURL),
+           let map = try? NSKeyedUnarchiver.unarchivedObject(ofClass: ARWorldMap.self, from: d) {
+            c.initialWorldMap = map
+            view.session.run(c, options: [.resetTracking, .removeExistingAnchors])
+            model.status = "Look around your desk to restore your panels"
+            return
+        }
+    }
+    view.session.run(c, options: reset ? [.resetTracking, .removeExistingAnchors] : [])
     model.status = refs.isEmpty ? "" : "Looking for \(refs.count) card\(refs.count == 1 ? "" : "s")…"
 }
 
@@ -435,7 +488,8 @@ struct ARContainer: UIViewRepresentable {
         func show(_ name: String, _ on: Bool) {
             guard let node = cardNodes[name], shown.contains(name) != on else { return }
             node.removeAction(forKey: "fade")
-            if name == "joker" { model.jokerShown = on; model.saveSetup = { [weak self] in self?.saveSetup() } }
+            if name == "joker" { model.jokerShown = on; model.saveSetup = { [weak self] in self?.saveSetup(); self?.saveMap() } }
+            model.saveMap = { [weak self] in self?.saveMap() }
             if on {
                 shown.insert(name); node.isHidden = false
                 node.runAction(.fadeIn(duration: 0.2), forKey: "fade")
@@ -513,6 +567,27 @@ struct ARContainer: UIViewRepresentable {
         func jokerDedupe() {
             let j = shown.contains("joker")
             for (name, n) in cardNodes where name != "joker" { n.childNodes.forEach { $0.isHidden = j } }
+        }
+
+        // ---- remember the room: each shown panel becomes a named ARAnchor saved in the world map ----
+        func saveMap() {
+            guard let session = model.view?.session, !shown.isEmpty else { return }
+            for a in session.currentFrame?.anchors ?? [] where a.name?.hasPrefix("card-") == true { session.remove(anchor: a) }
+            for name in shown { if let n = cardNodes[name] { session.add(anchor: ARAnchor(name: "card-" + name, transform: n.simdWorldTransform)) } }
+            session.getCurrentWorldMap { map, _ in
+                guard let map, let d = try? NSKeyedArchiver.archivedData(withRootObject: map, requiringSecureCoding: true) else { return }
+                try? d.write(to: Model.mapURL)
+            }
+        }
+        func renderer(_ r: SCNSceneRenderer, didAdd node: SCNNode, for anchor: ARAnchor) {
+            guard let full = anchor.name, full.hasPrefix("card-") else { return }
+            let name = String(full.dropFirst(5)), t = anchor.transform
+            DispatchQueue.main.async {
+                guard !self.shown.contains(name), name == "joker" || self.model.cards.contains(Int(name) ?? -1) else { return }
+                let n = self.cardNode(name); n.simdTransform = t; self.show(name, true)
+                self.jokerDedupe()
+                self.model.status = "Restored ✓"
+            }
         }
 
         func cardNode(_ name: String) -> SCNNode {
