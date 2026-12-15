@@ -21,6 +21,9 @@ final class Model: ObservableObject {
     static func savedCards() -> [Int] { (0..<maxCards).filter { FileManager.default.fileExists(atPath: url($0).path) } }
     static let cardWidth: CGFloat = 0.0635          // poker card, metres. ponytail: assumed, set to Zac's measured card width
     @Published var fixedFocus = UserDefaults.standard.bool(forKey: "fixedFocus")
+    // Locked (default): a panel stays where it was put. It only moves if its card is seen
+    // somewhere clearly new (10 cm+) and held there for a second. Nothing hides it.
+    @Published var locked = UserDefaults.standard.object(forKey: "locked") as? Bool ?? true
     static var noLidar = false                       // set if LiDAR depth can't run alongside occlusion
     static var no4K = false                          // set if 4K + occlusion can't run together
     static var imageAspect: CGFloat = 0.75          // camera image width/height in portrait (0.5625 at 4K)
@@ -47,6 +50,12 @@ struct ContentView: View {
                 VStack {
                     HStack {
                         Spacer()
+                        Button(model.locked ? "Locked" : "Follow") {
+                            model.locked.toggle()
+                            UserDefaults.standard.set(model.locked, forKey: "locked")
+                        }
+                        .font(.footnote.bold()).padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(.black.opacity(0.5), in: Capsule()).foregroundStyle(.white)
                         Button(model.fixedFocus ? "Focus: fixed" : "Focus: auto") {
                             model.fixedFocus.toggle()
                             UserDefaults.standard.set(model.fixedFocus, forKey: "fixedFocus")
@@ -390,6 +399,20 @@ struct ARContainer: UIViewRepresentable {
                 model.status = "Card's not there: hidden"
             }
         }
+        // Locked mode: ignore jitter and small nudges; a deliberate move (10 cm+, held 1 s) re-hooks the panel.
+        var moveCand: [String: (pos: simd_float3, since: TimeInterval)] = [:]
+        func relocate(_ name: String, _ t: simd_float4x4, _ now: TimeInterval) {
+            guard let n = cardNodes[name] else { return }
+            let pos = simd_make_float3(t.columns.3)
+            if simd_distance(n.simdPosition, pos) < 0.10 { moveCand[name] = nil; return }
+            if let c = moveCand[name], simd_distance(c.pos, pos) < 0.03 {
+                if now - c.since > 1.0 {
+                    n.runAction(.sequence([.fadeOut(duration: 0.15), .run { $0.simdTransform = t }, .fadeIn(duration: 0.2)]))
+                    moveCand[name] = nil
+                    model.status = "Moved ✓"
+                }
+            } else { moveCand[name] = (pos, now) }
+        }
         func place(_ name: String, at pos: simd_float3) -> Bool {
             let n = cardNode(name)
             if simd_distance(n.simdPosition, pos) < 0.05 || !shown.contains(name) { n.simdPosition = pos; pending[name] = nil; return true }
@@ -420,6 +443,7 @@ struct ARContainer: UIViewRepresentable {
             for case let a as ARImageAnchor in frame.anchors where a.isTracked {
                 guard let name = a.referenceImage.name, trusted[a.identifier] == true else { continue }
                 let n = cardNode(name)
+                if model.locked && shown.contains(name) { relocate(name, a.transform, frame.timestamp); continue }
                 n.simdTransform = a.transform
                 pending[name] = nil
                 seen.insert(name); absentSince[name] = nil; show(name, true)
@@ -468,12 +492,17 @@ struct ARContainer: UIViewRepresentable {
                         let toCam = frame.camera.transform.columns.3 - hit.worldTransform.columns.3
                         n.simdEulerAngles = simd_float3(0, atan2(toCam.x, toCam.z), 0)
                     }
+                    if model.locked && shown.contains(name) {
+                        var t = n.simdTransform; t.columns.3 = hit.worldTransform.columns.3
+                        relocate(name, t, frame.timestamp); seen.insert(name); continue
+                    }
                     guard place(name, at: simd_make_float3(hit.worldTransform.columns.3)) else { continue }
                     seen.insert(name); absentSince[name] = nil; show(name, true)
                 }
             }
 
-            // 3. presence check for shown cards nobody found this round
+            // 3. presence check for shown cards nobody found this round (Follow mode only)
+            if model.locked { return }
             let fwd = -simd_make_float3(frame.camera.transform.columns.2)
             defer { lastForward = fwd }
             guard let lf = lastForward, acos(min(1, simd_dot(fwd, lf))) < 0.05,   // steady: < ~3° turn per 0.2 s
