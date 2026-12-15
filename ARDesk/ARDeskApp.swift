@@ -20,6 +20,7 @@ final class Model: ObservableObject {
     static func url(_ i: Int) -> URL { dir.appendingPathComponent("card\(i).png") }
     static func savedCards() -> [Int] { (0..<maxCards).filter { FileManager.default.fileExists(atPath: url($0).path) } }
     static let cardWidth: CGFloat = 0.0635          // poker card, metres. ponytail: assumed, set to Zac's measured card width
+    @Published var fixedFocus = UserDefaults.standard.bool(forKey: "fixedFocus")
     static var noLidar = false                       // set if LiDAR depth can't run alongside occlusion
     static var no4K = false                          // set if 4K + occlusion can't run together
     static var imageAspect: CGFloat = 0.75          // camera image width/height in portrait (0.5625 at 4K)
@@ -43,6 +44,20 @@ struct ContentView: View {
                         .position(x: geo.size.width / 2, y: geo.size.height / 2)
                 }
                 if !seenHelp { help }
+                VStack {
+                    HStack {
+                        Spacer()
+                        Button(model.fixedFocus ? "Focus: fixed" : "Focus: auto") {
+                            model.fixedFocus.toggle()
+                            UserDefaults.standard.set(model.fixedFocus, forKey: "fixedFocus")
+                            restart(model)
+                        }
+                        .font(.footnote.bold()).padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(.black.opacity(0.5), in: Capsule()).foregroundStyle(.white)
+                    }
+                    Spacer()
+                }
+                .padding(.top, 60).padding(.trailing, 16)
                 VStack {
                     Spacer()
                     Text(model.teaching ? "Card \(model.cards.count + 1): \(Panel.all[model.cards.count % Panel.all.count].name). Lay it flat, fill the frame" : model.status)
@@ -137,6 +152,7 @@ func restart(_ model: Model) {
     // World tracking keeps panels where cards were when a card blurs out of recognition;
     // tracked images still follow cards that move.
     let c = ARWorldTrackingConfiguration()
+    c.isAutoFocusEnabled = !model.fixedFocus   // fixed focus: no hunting blur, but very close things can be soft
     // 4K camera feed: more pixels on small, far-away cards
     if let f = ARWorldTrackingConfiguration.recommendedVideoFormatFor4KResolution {
         c.videoFormat = f
