@@ -18,7 +18,7 @@ final class Model: ObservableObject {
     @Published var teaching = Model.savedCards().isEmpty
     @Published var status = ""
     static let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-    static let maxCards = 4
+    static let maxCards = 6
     static func url(_ i: Int) -> URL { dir.appendingPathComponent("card\(i).png") }
     static let jokerURL = dir.appendingPathComponent("joker.png")
     @Published var hasJoker = FileManager.default.fileExists(atPath: Model.jokerURL.path)
@@ -49,6 +49,7 @@ struct ContentView: View {
     var body: some View {
         content
             .onChange(of: phase) { _, p in if p != .active { model.saveMap?() } }
+            .onAppear { UIApplication.shared.isIdleTimerDisabled = true }   // hands-free: never auto-lock
             .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
                 // heat guard: 4K + LiDAR + Vision run hot; drop to 1080p without losing your panels
                 let t = ProcessInfo.processInfo.thermalState
@@ -281,8 +282,10 @@ struct ARContainer: UIViewRepresentable {
         func renderer(_ r: SCNSceneRenderer, updateAtTime t: TimeInterval) {
             guard let cam = r.pointOfView?.simdWorldPosition else { return }
             for n in screens where n.parent != nil {
-                let k = Float(min(3, max(1, simd_distance(cam, n.simdWorldPosition) / 0.4)))
-                n.simdScale = simd_float3(repeating: k)
+                let d = simd_distance(cam, n.simdWorldPosition)
+                n.simdScale = simd_float3(repeating: Float(min(3, max(1, d / 0.4))))
+                // closer than ~25 cm (leaning over the cards) the screen turns see-through so it doesn't blind you
+                n.opacity = CGFloat(min(1, max(0.15, (d - 0.12) / 0.15)))
             }
         }
         var lastHand: TimeInterval = 0
@@ -768,15 +771,15 @@ struct ARContainer: UIViewRepresentable {
             // always turn to face you (around the vertical axis only, so it stays upright)
             let face = SCNBillboardConstraint(); face.freeAxes = .Y
             p.constraints = [face]
-            if Panel.all[i % Panel.all.count].name == "Mac screen" {
+            if let sid = Panel.all[i % Panel.all.count].stream {
                 // your Mac, live: a bigger 16:10 screen, fed by deskcast on the Mac
                 let mw: CGFloat = 0.26, mh: CGFloat = 0.1625
                 let plane = SCNPlane(width: mw, height: mh)
                 plane.cornerRadius = 0.004
                 let mm = plane.firstMaterial!
-                mm.diffuse.contents = MacLink.shared.last ?? MacLink.placeholder
+                mm.diffuse.contents = MacLink.shared.last[sid] ?? MacLink.placeholder
                 mm.lightingModel = .constant; mm.isDoubleSided = true
-                MacLink.shared.materials.add(mm)
+                MacLink.shared.add(mm, sid)
                 p.geometry = plane
                 p.pivot = SCNMatrix4MakeTranslation(0, -Float(mh / 2), 0)
                 MacLink.shared.start()
@@ -833,7 +836,11 @@ struct Panel {
         Panel(name: "Mac screen", lines: ["mac"]),
         Panel(name: "Calendar", lines: ["[Time] [Event]", "[Time] [Event]", "[Time] [Event]"]),
         Panel(name: "Notifications", lines: ["Messages: [Preview]", "GitHub: [Preview]", "Mail: [Preview]"]),
+        Panel(name: "Mac window 1", lines: ["mac"]),   // windows listed in ~/.config/deskcast/windows on the Mac
+        Panel(name: "Mac window 2", lines: ["mac"]),
     ]
+    // stream number deskcast sends for this panel: 0 = whole screen, 1… = the windows
+    var stream: Int? { name == "Mac screen" ? 0 : name.hasPrefix("Mac window ") ? Int(name.dropFirst(11)) : nil }
     func scene() -> SKScene {
         if lines.isEmpty { return GraphScene(size: CGSize(width: 700, height: 450)) }
         if name == "Calendar" { return CalendarScene(size: CGSize(width: 700, height: 450)) }
@@ -961,10 +968,15 @@ final class CalendarScene: SKScene, Tappable {
 // Receives your Mac screen from deskcast (Bonjour _ardesk._tcp): 4-byte length + JPEG, repeated.
 final class MacLink {
     static let shared = MacLink()
-    let materials = NSHashTable<SCNMaterial>.weakObjects()
-    var last: UIImage?
+    var materials: [Int: NSHashTable<SCNMaterial>] = [:]
+    var last: [Int: UIImage] = [:]
     var browser: NWBrowser?, conn: NWConnection?
+    var tries = 0
     let q = DispatchQueue(label: "maclink")
+    func add(_ m: SCNMaterial, _ sid: Int) {
+        if materials[sid] == nil { materials[sid] = .weakObjects() }
+        materials[sid]?.add(m)
+    }
     static let placeholder: UIImage = UIGraphicsImageRenderer(size: CGSize(width: 800, height: 500)).image { ctx in
         UIColor(white: 0.12, alpha: 1).setFill(); ctx.fill(CGRect(x: 0, y: 0, width: 800, height: 500))
         let t = "Looking for your Mac…\nRun deskcast on the Mac" as NSString
@@ -975,8 +987,8 @@ final class MacLink {
         guard browser == nil else { return }
         let b = NWBrowser(for: .bonjour(type: "_ardesk._tcp", domain: nil), using: .tcp)
         b.browseResultsChangedHandler = { results, _ in
-            guard self.conn == nil, let r = results.first else { return }
-            self.connect(r.endpoint)
+            guard self.conn == nil, !results.isEmpty else { return }
+            self.retry()
         }
         b.start(queue: q)
         browser = b
@@ -988,25 +1000,35 @@ final class MacLink {
             case .ready:
                 c.send(content: Data(deskcastToken.utf8), completion: .contentProcessed { _ in })   // prove it's Zac's phone
                 self.readFrame(c)
+            case .waiting:
+                c.cancel()   // this path (e.g. loopback/AWDL copy of the service) can't reach it: try the next one
             case .failed, .cancelled:
-                self.conn = nil
-                // retry in 3 s in case deskcast is still there (the browser only fires on changes)
-                self.q.asyncAfter(deadline: .now() + 3) { if self.conn == nil, let r = self.browser?.browseResults.first { self.connect(r.endpoint) } }
+                if self.conn === c { self.conn = nil }
+                self.q.asyncAfter(deadline: .now() + 2) { if self.conn == nil { self.retry() } }
             default: break
             }
         }
         conn = c
         c.start(queue: q)
     }
+    // Bonjour lists the Mac once per network path; cycle through them until one connects
+    func retry() {
+        guard let rs = browser?.browseResults, !rs.isEmpty else { return }
+        let r = Array(rs)[tries % rs.count]; tries += 1
+        connect(r.endpoint)
+    }
+    // packet: 1-byte stream id, 4-byte big-endian length, JPEG
     func readFrame(_ c: NWConnection) {
-        c.receive(minimumIncompleteLength: 4, maximumLength: 4) { head, _, done, err in
-            guard let head, head.count == 4, err == nil, !done else { c.cancel(); return }
-            let n = Int(head.withUnsafeBytes { $0.load(as: UInt32.self).bigEndian })
+        c.receive(minimumIncompleteLength: 5, maximumLength: 5) { head, _, done, err in
+            guard let head, head.count == 5, err == nil, !done else { c.cancel(); return }
+            let sid = Int(head[head.startIndex])
+            let n = Int(head.dropFirst().withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian })
             c.receive(minimumIncompleteLength: n, maximumLength: n) { body, _, done, err in
                 guard let body, err == nil, !done else { c.cancel(); return }
                 if let img = UIImage(data: body) {
-                    self.last = img
-                    DispatchQueue.main.async { self.materials.allObjects.forEach { $0.diffuse.contents = img } }
+                    self.last[sid] = img
+                    let mats = self.materials[sid]?.allObjects ?? []
+                    DispatchQueue.main.async { mats.forEach { $0.diffuse.contents = img } }
                 }
                 self.readFrame(c)
             }

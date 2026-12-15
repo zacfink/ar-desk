@@ -1,7 +1,7 @@
 // deskcast: streams your Mac screen (or one app's window) to AR Desk on the iPhone.
-//   deskcast            whole main display
-//   deskcast Terminal   the first window of that app
-// Frames: JPEG, ~10 fps, 4-byte big-endian length prefix, over TCP. Found via Bonjour (_ardesk._tcp).
+// Stream 0 = whole main display; streams 1… = one window each of the apps listed (one per line)
+// in ~/.config/deskcast/windows. Packet: 1-byte stream id, 4-byte big-endian length, JPEG (~10 fps).
+// Found via Bonjour (_ardesk._tcp).
 // Security: a phone must first send the 32-char token from ~/.config/deskcast/token (built into AR Desk),
 // or it's dropped. Capture only runs while an approved phone is connected.
 import Foundation
@@ -9,54 +9,69 @@ import ScreenCaptureKit
 import CoreImage
 import Network
 
-final class Cast: NSObject, SCStreamOutput {
+// One capture: the display (sid 0) or one app's window.
+final class Feed: NSObject, SCStreamOutput {
+    let sid: UInt8, cast: Cast
+    var stream: SCStream?, busy = false
+    init(_ sid: UInt8, _ cast: Cast) { self.sid = sid; self.cast = cast }
+    func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, !cast.clients.isEmpty, !busy, let px = sb.imageBuffer else { return }
+        guard let jpg = cast.ci.jpegRepresentation(of: CIImage(cvPixelBuffer: px), colorSpace: CGColorSpaceCreateDeviceRGB(),
+                                              options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.6]) else { return }
+        var len = UInt32(jpg.count).bigEndian
+        let packet = Data([sid]) + Data(bytes: &len, count: 4) + jpg
+        busy = true   // drop frames while the last one is still sending (no lag build-up)
+        let g = DispatchGroup()
+        for c in cast.clients { g.enter(); c.send(content: packet, completion: .contentProcessed { _ in g.leave() }) }
+        g.notify(queue: cast.q) { self.busy = false }
+    }
+}
+
+final class Cast {
     var clients: [NWConnection] = []
     let ci = CIContext()
     let q = DispatchQueue(label: "cast")
-    var stream: SCStream?
-    var busy = false
+    var feeds: [Feed] = []
 
-    var app: String?
     func clientsChanged() {   // on q
-        if !clients.isEmpty, stream == nil { Task { do { try await self.start(app: self.app) } catch { print("capture failed: \(error.localizedDescription)") } } }
-        if clients.isEmpty, let s = stream { stream = nil; Task { try? await s.stopCapture() }; print("idle: capture stopped") }
-    }
-
-    func start(app: String?) async throws {
-        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
-        let filter: SCContentFilter
-        let cfg = SCStreamConfiguration()
-        if let app, let w = content.windows.first(where: { $0.owningApplication?.applicationName.localizedCaseInsensitiveContains(app) == true && $0.frame.width > 200 }) {
-            filter = SCContentFilter(desktopIndependentWindow: w)
-            cfg.width = Int(w.frame.width * 2); cfg.height = Int(w.frame.height * 2)
-            print("casting window: \(w.owningApplication?.applicationName ?? "") — \(w.title ?? "")")
-        } else {
-            guard let d = content.displays.first else { throw NSError(domain: "deskcast", code: 1) }
-            filter = SCContentFilter(display: d, excludingWindows: [])
-            cfg.width = d.width * 2; cfg.height = d.height * 2
-            print("casting display \(d.width)×\(d.height)")
+        if !clients.isEmpty, feeds.isEmpty { Task { await self.startAll() } }
+        if clients.isEmpty, !feeds.isEmpty {
+            let old = feeds; feeds = []
+            Task { for f in old { try? await f.stream?.stopCapture() } }
+            print("idle: capture stopped")
         }
-        // cap the long side at 1600 px: sharp enough to read, small enough for Wi-Fi
-        let k = min(1, 1600 / Double(max(cfg.width, cfg.height)))
-        cfg.width = Int(Double(cfg.width) * k); cfg.height = Int(Double(cfg.height) * k)
-        cfg.minimumFrameInterval = CMTime(value: 1, timescale: 10)
-        cfg.showsCursor = true
-        let s = SCStream(filter: filter, configuration: cfg, delegate: nil)
-        try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: q)
-        try await s.startCapture()
-        stream = s
     }
-
-    func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, !clients.isEmpty, !busy, let px = sb.imageBuffer else { return }
-        guard let jpg = ci.jpegRepresentation(of: CIImage(cvPixelBuffer: px), colorSpace: CGColorSpaceCreateDeviceRGB(),
-                                              options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.6]) else { return }
-        var len = UInt32(jpg.count).bigEndian
-        let packet = Data(bytes: &len, count: 4) + jpg
-        busy = true   // drop frames while the last one is still sending (no lag build-up)
-        let g = DispatchGroup()
-        for c in clients { g.enter(); c.send(content: packet, completion: .contentProcessed { _ in g.leave() }) }
-        g.notify(queue: q) { self.busy = false }
+    func startAll() async {
+        let apps = ((try? String(contentsOfFile: NSHomeDirectory() + "/.config/deskcast/windows", encoding: .utf8)) ?? "")
+            .split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false) else { print("capture failed: no permission?"); return }
+        var made: [Feed] = []
+        for (i, app) in ([nil] + apps.map { Optional($0) }).enumerated() {
+            let f = Feed(UInt8(i), self)
+            let cfg = SCStreamConfiguration(), filter: SCContentFilter
+            if let app {
+                guard let w = content.windows.first(where: { $0.owningApplication?.applicationName.localizedCaseInsensitiveContains(app) == true && $0.frame.width > 200 && $0.isOnScreen })
+                        ?? content.windows.first(where: { $0.owningApplication?.applicationName.localizedCaseInsensitiveContains(app) == true && $0.frame.width > 200 })
+                else { print("window \(i): no \(app) window open"); continue }
+                filter = SCContentFilter(desktopIndependentWindow: w)
+                cfg.width = Int(w.frame.width * 2); cfg.height = Int(w.frame.height * 2)
+                print("window \(i): \(w.owningApplication?.applicationName ?? "") — \(w.title ?? "")")
+            } else {
+                guard let d = content.displays.first else { continue }
+                filter = SCContentFilter(display: d, excludingWindows: [])
+                cfg.width = d.width * 2; cfg.height = d.height * 2
+                print("stream 0: display \(d.width)×\(d.height)")
+            }
+            // cap the long side at 1600 px: sharp enough to read, small enough for Wi-Fi
+            let k = min(1, 1600 / Double(max(cfg.width, cfg.height)))
+            cfg.width = Int(Double(cfg.width) * k); cfg.height = Int(Double(cfg.height) * k)
+            cfg.minimumFrameInterval = CMTime(value: 1, timescale: 10)
+            cfg.showsCursor = true
+            let s = SCStream(filter: filter, configuration: cfg, delegate: nil)
+            do { try s.addStreamOutput(f, type: .screen, sampleHandlerQueue: q); try await s.startCapture(); f.stream = s; made.append(f) }
+            catch { print("stream \(i) failed: \(error.localizedDescription)") }
+        }
+        q.async { if self.clients.isEmpty { Task { for f in made { try? await f.stream?.stopCapture() } } } else { self.feeds = made } }
     }
 }
 
@@ -84,6 +99,5 @@ listener.newConnectionHandler = { c in
     c.start(queue: cast.q)
 }
 listener.start(queue: cast.q)
-cast.app = CommandLine.arguments.dropFirst().first
 print("ready: waiting for AR Desk (capture starts when the phone connects)")
 dispatchMain()
