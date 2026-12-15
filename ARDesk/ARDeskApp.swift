@@ -200,6 +200,17 @@ struct ARContainer: UIViewRepresentable {
         let model: Model
         init(_ m: Model) { model = m }
         var chart: SCNNode?
+        var screens: [SCNNode] = []
+
+        // Screens grow as you step back so they stay readable; desk models (the chart) keep real size.
+        // ponytail: linear past 40 cm, capped at 3×; tune the 0.4 / 3 if it feels off
+        func renderer(_ r: SCNSceneRenderer, updateAtTime t: TimeInterval) {
+            guard let cam = r.pointOfView?.simdWorldPosition else { return }
+            for n in screens where n.parent != nil {
+                let k = Float(min(3, max(1, simd_distance(cam, n.simdWorldPosition) / 0.4)))
+                n.simdScale = simd_float3(repeating: k)
+            }
+        }
         var lastHand: TimeInterval = 0
         var pinchX: CGFloat?
         let handReq: VNDetectHumanHandPoseRequest = { let r = VNDetectHumanHandPoseRequest(); r.maximumHandCount = 1; return r }()
@@ -435,7 +446,7 @@ struct ARContainer: UIViewRepresentable {
             if gen != model.generation {   // restarted: drop old nodes (cards may be re-taught)
                 gen = model.generation
                 cardNodes.values.forEach { $0.removeFromParentNode() }
-                cardNodes = [:]; refThumbs = [:]; absentSince = [:]; chart = nil
+                cardNodes = [:]; refThumbs = [:]; absentSince = [:]; chart = nil; screens = []
                 shown = []; pending = [:]; trusted = [:]
             }
             var seen = Set<String>()
@@ -587,7 +598,10 @@ struct ARContainer: UIViewRepresentable {
             m.isDoubleSided = true
             m.lightingModel = .constant
             let p = SCNNode(geometry: panel)
-            p.position = SCNVector3(0, Float(ph / 2) + 0.005, -Float(size.height / 2) - 0.01)
+            // pivot at the panel's bottom edge so it grows upward, never into the desk
+            p.pivot = SCNMatrix4MakeTranslation(0, -Float(ph / 2), 0)
+            p.position = SCNVector3(0, 0.005, -Float(size.height / 2) - 0.01)
+            screens.append(p)
             // always turn to face you (around the vertical axis only, so it stays upright)
             let face = SCNBillboardConstraint(); face.freeAxes = .Y
             p.constraints = [face]
