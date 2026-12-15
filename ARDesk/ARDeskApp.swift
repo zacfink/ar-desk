@@ -19,6 +19,11 @@ final class Model: ObservableObject {
     static let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     static let maxCards = 4
     static func url(_ i: Int) -> URL { dir.appendingPathComponent("card\(i).png") }
+    static let jokerURL = dir.appendingPathComponent("joker.png")
+    @Published var hasJoker = FileManager.default.fileExists(atPath: Model.jokerURL.path)
+    @Published var teachingJoker = false
+    @Published var jokerShown = false
+    var saveSetup: (() -> Void)?
     static func savedCards() -> [Int] { (0..<maxCards).filter { FileManager.default.fileExists(atPath: url($0).path) } }
     static let cardWidth: CGFloat = 0.0635          // poker card, metres. ponytail: assumed, set to Zac's measured card width
     @Published var fixedFocus = UserDefaults.standard.bool(forKey: "fixedFocus")
@@ -39,7 +44,7 @@ struct ContentView: View {
         GeometryReader { geo in
             ZStack {
                 ARContainer(model: model)
-                if model.teaching {
+                if model.teaching || model.teachingJoker {
                     // frame showing what gets captured (centre 50% of the camera image's width)
                     let shown = max(geo.size.width, geo.size.height * Model.imageAspect)
                     let w = shown * 0.5
@@ -70,17 +75,23 @@ struct ContentView: View {
                 .padding(.top, 60).padding(.trailing, 16)
                 VStack {
                     Spacer()
-                    Text(model.teaching ? "Card \(model.cards.count + 1): \(Panel.all[model.cards.count % Panel.all.count].name). Lay it flat, fill the frame" : model.status)
+                    Text(model.teachingJoker ? "Joker: lay it flat, fill the frame" : model.teaching ? "Card \(model.cards.count + 1): \(Panel.all[model.cards.count % Panel.all.count].name). Lay it flat, fill the frame" : model.status)
                         .font(.headline).foregroundStyle(.white).multilineTextAlignment(.center)
                         .padding(10).background(.black.opacity(0.5), in: Capsule())
                     HStack(spacing: 12) {
-                        if model.teaching {
+                        if model.teachingJoker {
+                            pill("Use joker") { capture(model) }
+                            pill("Cancel", dim: true) { model.teachingJoker = false }
+                        } else if model.teaching {
                             pill("Use this card") { capture(model) }
                             if !model.cards.isEmpty { pill("Cancel", dim: true) { model.teaching = false } }
                         } else {
                             if model.cards.count < Model.maxCards { pill("Add card") { model.teaching = true; restart(model) } }
+                            if !model.hasJoker { pill("Joker", dim: true) { model.teachingJoker = true } }
+                            if model.jokerShown { pill("Save setup", dim: true) { model.saveSetup?() } }
                             pill("Reset", dim: true) {
                                 for i in 0..<Model.maxCards { try? FileManager.default.removeItem(at: Model.url(i)) }
+                                try? FileManager.default.removeItem(at: Model.jokerURL); model.hasJoker = false
                                 model.cards = []; model.teaching = true; restart(model)
                             }
                         }
@@ -100,7 +111,7 @@ extension ContentView {
             Label("Teach a card: lay it flat, fill the frame, tap Use this card", systemImage: "rectangle.portrait")
             Label("Pinch over the chart and slide to turn it", systemImage: "hand.pinch")
             Label("Tap a button by pushing your fingertip into it", systemImage: "hand.point.up.left")
-            Label("Flip a card or take it away to hide its panel", systemImage: "arrow.uturn.down")
+            Label("Put down the Joker to bring up your whole setup", systemImage: "square.grid.2x2")
             Button("Got it") { seenHelp = true }
                 .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 12)
                 .background(Color(red: 0.06, green: 0.46, blue: 0.43), in: Capsule()).foregroundStyle(.white)
@@ -124,6 +135,11 @@ func capture(_ model: Model) {
         let crop = CGRect(x: e.midX - w / 2, y: e.midY - h / 2, width: w, height: h)
         return CIContext().createCGImage(img.cropped(to: crop), from: crop)
     }() else { return }
+    if model.teachingJoker {
+        try? UIImage(cgImage: cg).pngData()?.write(to: Model.jokerURL)
+        model.hasJoker = true; model.teachingJoker = false
+        restart(model); return
+    }
     guard let slot = (0..<Model.maxCards).first(where: { !model.cards.contains($0) }) else { return }
     try? UIImage(cgImage: cg).pngData()?.write(to: Model.url(slot))
     model.cards = Model.savedCards()
@@ -177,8 +193,12 @@ func restart(_ model: Model) {
     if Model.no4K, let f = ARWorldTrackingConfiguration.supportedVideoFormats.first(where: { $0.imageResolution.width <= 1920 }) {
         c.videoFormat = f; Model.imageAspect = f.imageResolution.height / f.imageResolution.width
     }
-    c.detectionImages = Set(refs)
-    c.maximumNumberOfTrackedImages = Model.maxCards
+    var all = refs
+    if let cg = UIImage(contentsOfFile: Model.jokerURL.path)?.cgImage {
+        let j = ARReferenceImage(cg, orientation: .up, physicalWidth: Model.cardWidth); j.name = "joker"; all.append(j)
+    }
+    c.detectionImages = Set(all)
+    c.maximumNumberOfTrackedImages = Model.maxCards + 1
     view.session.run(c, options: [.resetTracking, .removeExistingAnchors])
     model.status = refs.isEmpty ? "" : "Looking for \(refs.count) card\(refs.count == 1 ? "" : "s")…"
 }
@@ -401,6 +421,7 @@ struct ARContainer: UIViewRepresentable {
         func show(_ name: String, _ on: Bool) {
             guard let node = cardNodes[name], shown.contains(name) != on else { return }
             node.removeAction(forKey: "fade")
+            if name == "joker" { model.jokerShown = on; model.saveSetup = { [weak self] in self?.saveSetup() } }
             if on {
                 shown.insert(name); node.isHidden = false
                 node.runAction(.fadeIn(duration: 0.2), forKey: "fade")
@@ -435,7 +456,7 @@ struct ARContainer: UIViewRepresentable {
 
         func cardNode(_ name: String) -> SCNNode {
             if let n = cardNodes[name] { return n }
-            let n = makeCardNode(name)
+            let n = name == "joker" ? makeSetupNode() : makeCardNode(name)
             n.isHidden = true; n.opacity = 0
             model.view?.scene.rootNode.addChildNode(n)
             cardNodes[name] = n
@@ -464,7 +485,7 @@ struct ARContainer: UIViewRepresentable {
             lastCheck = frame.timestamp
             let img = CIImage(cvPixelBuffer: frame.capturedImage)
             let W = img.extent.width, H = img.extent.height
-            let names = model.cards.map { "\($0)" }
+            let names = model.cards.map { "\($0)" } + (model.hasJoker ? ["joker"] : [])
             hint(frame, seen: seen)
 
             // wrong-card guard: re-check each tracked ARKit match (look-alike faces can fool ARKit)
@@ -554,7 +575,8 @@ struct ARContainer: UIViewRepresentable {
 
         func refThumb(_ name: String) -> [Float]? {
             if let t = refThumbs[name] { return t }
-            guard let i = Int(name), let cg = UIImage(contentsOfFile: Model.url(i).path)?.cgImage,
+            let url = name == "joker" ? Model.jokerURL : Model.url(Int(name) ?? 0)
+            guard let cg = UIImage(contentsOfFile: url.path)?.cgImage,
                   let t = thumb(CIImage(cgImage: cg)) else { return nil }
             refThumbs[name] = t
             return t
@@ -578,7 +600,42 @@ struct ARContainer: UIViewRepresentable {
             return da > 0 && db > 0 ? num / (da * db).squareRoot() : 0
         }
 
-        func makeCardNode(_ name: String) -> SCNNode {
+        // ---- Joker = your whole setup: every panel, laid out around the Joker ----
+        // Offsets are in the Joker's frame (x right, -z away from you). "Save setup" records where your
+        // individual cards' panels sit relative to the Joker right now.
+        static let defaultSetup: [[Float]] = [[-0.22, 0, -0.04], [0, 0, -0.12], [0.22, 0, -0.04], [0.40, 0, 0.02]]
+        func setupOffsets() -> [[Float]] {
+            (UserDefaults.standard.array(forKey: "setup") as? [[Float]]) ?? Self.defaultSetup
+        }
+        func makeSetupNode() -> SCNNode {
+            let node = SCNNode()
+            let outline = SCNPlane(width: Model.cardWidth * 1.06, height: Model.cardWidth * 88 / 63 * 1.06)
+            outline.firstMaterial?.diffuse.contents = UIColor(red: 1, green: 0.31, blue: 0.71, alpha: 0.35)
+            let o = SCNNode(geometry: outline); o.eulerAngles.x = -.pi / 2
+            node.addChildNode(o)
+            for (i, off) in setupOffsets().enumerated() where i < Panel.all.count {
+                let child = makeCardNode("\(i)", outline: false)
+                child.simdPosition = simd_float3(off[0], off[1], off[2])
+                child.name = "setup-\(i)"
+                node.addChildNode(child)
+            }
+            return node
+        }
+        func saveSetup() {
+            guard let j = cardNodes["joker"], shown.contains("joker") else { return }
+            var offs = setupOffsets()
+            let inv = simd_inverse(j.simdWorldTransform)
+            for (name, n) in cardNodes where name != "joker" && shown.contains(name) {
+                guard let i = Int(name), i < offs.count else { continue }
+                let p = inv * simd_float4(n.simdWorldPosition, 1)
+                offs[i] = [p.x, 0, p.z]
+                j.childNode(withName: "setup-\(i)", recursively: false)?.simdPosition = simd_float3(p.x, 0, p.z)
+            }
+            UserDefaults.standard.set(offs, forKey: "setup")
+            model.status = "Setup saved ✓"
+        }
+
+        func makeCardNode(_ name: String, outline showOutline: Bool = true) -> SCNNode {
             let node = SCNNode()
             let size = CGSize(width: Model.cardWidth, height: Model.cardWidth * 88 / 63)
 
@@ -586,7 +643,7 @@ struct ARContainer: UIViewRepresentable {
             let outline = SCNPlane(width: size.width * 1.06, height: size.height * 1.06)
             outline.firstMaterial?.diffuse.contents = UIColor(red: 0.06, green: 0.46, blue: 0.43, alpha: 0.35)
             let o = SCNNode(geometry: outline); o.eulerAngles.x = -.pi / 2
-            node.addChildNode(o)
+            if showOutline { node.addChildNode(o) }
 
             // panel standing up behind the card's top edge
             let pw: CGFloat = 0.14, ph: CGFloat = 0.09
