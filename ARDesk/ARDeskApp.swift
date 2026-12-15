@@ -123,6 +123,7 @@ struct ARContainer: UIViewRepresentable {
         // Pinch to turn: thumb + index tips together = grab; sliding sideways turns the chart.
         // ponytail: 2D pinch from the camera image, no depth; add LiDAR depth to grab only near the chart
         func session(_ session: ARSession, didUpdate frame: ARFrame) {
+            checkPresence(frame)
             guard let chart, frame.timestamp - lastHand > 1.0 / 15 else { return }
             lastHand = frame.timestamp
             let h = VNImageRequestHandler(cvPixelBuffer: frame.capturedImage, orientation: .right)
@@ -146,18 +147,79 @@ struct ARContainer: UIViewRepresentable {
             pinchX = nil
             DispatchQueue.main.async { self.model.status = "Let go" }
         }
-        var lastSeen: [UUID: TimeInterval] = [:]
 
-        // Memory: the panel stays put while the card can't be recognized (blur, fast moves, looking away).
-        // But if the card's spot is in view and steady for 2 s and still not recognized, the card is gone: hide.
-        // ponytail: 2 s timeout guess, tune if it hides too eagerly or too late
-        func renderer(_ r: SCNSceneRenderer, updateAtTime t: TimeInterval) {
-            guard let view = r as? ARSCNView, let pov = r.pointOfView else { return }
-            for (id, node) in nodes {
-                guard let anchor = view.anchor(for: node) as? ARImageAnchor else { continue }
-                if anchor.isTracked || !r.isNode(node, insideFrustumOf: pov) { lastSeen[id] = t; node.isHidden = false; continue }
-                if t - (lastSeen[id] ?? t) > 2 { node.isHidden = true }
+        // Panels stay where their card is. They only hide on evidence the card isn't there:
+        // the card's spot is clearly in view, the phone is steady, and the pixels there don't look
+        // like that card (moved away, put away, flipped over). Blur or looking away never hides them.
+        var refThumbs: [String: [Float]] = [:]
+        var absentSince: [UUID: TimeInterval] = [:]
+        var lastCheck: TimeInterval = 0
+        var lastForward: simd_float3?
+        let ci = CIContext()
+
+        func checkPresence(_ frame: ARFrame) {
+            guard frame.timestamp - lastCheck > 0.2, let view = model.view else { return }
+            lastCheck = frame.timestamp
+            let fwd = -simd_make_float3(frame.camera.transform.columns.2)
+            defer { lastForward = fwd }
+            guard let lf = lastForward, acos(min(1, simd_dot(fwd, lf))) < 0.05,   // steady: < ~3° turn per 0.2 s
+                  case .normal = frame.camera.trackingState else { return }
+            let img = CIImage(cvPixelBuffer: frame.capturedImage)
+            let W = img.extent.width, H = img.extent.height
+            for case let a as ARImageAnchor in frame.anchors {
+                guard let name = a.referenceImage.name, let node = view.node(for: a) else { continue }
+                if a.isTracked { absentSince[a.identifier] = nil; show(node, true); continue }
+                let w = Float(a.referenceImage.physicalSize.width) / 2, h = Float(a.referenceImage.physicalSize.height) / 2
+                // card corners (image top = -z), projected into the camera image (CI is y-up)
+                let pts = [(-w, -h), (w, -h), (-w, h), (w, h)].map { (x, z) -> CGPoint in
+                    let world = a.transform * simd_float4(x, 0, z, 1)
+                    let p = frame.camera.projectPoint(simd_make_float3(world), orientation: .landscapeRight, viewportSize: CGSize(width: W, height: H))
+                    return CGPoint(x: p.x, y: H - p.y)
+                }
+                let inView = pts.allSatisfy { $0.x > 0 && $0.x < W && $0.y > 0 && $0.y < H }
+                let big = hypot(pts[0].x - pts[3].x, pts[0].y - pts[3].y) > 120
+                guard inView, big else { absentSince[a.identifier] = nil; continue }   // can't judge: keep it as is
+                let f = CIFilter(name: "CIPerspectiveCorrection", parameters: [kCIInputImageKey: img,
+                    "inputTopLeft": CIVector(cgPoint: pts[0]), "inputTopRight": CIVector(cgPoint: pts[1]),
+                    "inputBottomLeft": CIVector(cgPoint: pts[2]), "inputBottomRight": CIVector(cgPoint: pts[3])])
+                guard let out = f?.outputImage, let seen = thumb(out), let ref = refThumb(name) else { continue }
+                if ncc(seen, ref) > 0.45 { absentSince[a.identifier] = nil; show(node, true) }  // ponytail: 0.45 threshold, tune on real cards
+                else {
+                    let since = absentSince[a.identifier] ?? frame.timestamp
+                    absentSince[a.identifier] = since
+                    if frame.timestamp - since > 1.0 { show(node, false) }
+                }
             }
+        }
+        func show(_ node: SCNNode, _ on: Bool) {
+            guard node.isHidden == on else { return }
+            node.isHidden = !on
+            model.status = on ? "Pinned ✓" : "Card's not there: hidden"
+        }
+        func refThumb(_ name: String) -> [Float]? {
+            if let t = refThumbs[name] { return t }
+            guard let i = Int(name), let cg = UIImage(contentsOfFile: Model.url(i).path)?.cgImage,
+                  let t = thumb(CIImage(cgImage: cg)) else { return nil }
+            refThumbs[name] = t
+            return t
+        }
+        // 16×22 grey thumbnail
+        func thumb(_ im: CIImage) -> [Float]? {
+            let tw = 16, th = 22, e = im.extent
+            guard e.width > 0, e.height > 0 else { return nil }
+            let small = im.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY)
+                .concatenating(CGAffineTransform(scaleX: CGFloat(tw) / e.width, y: CGFloat(th) / e.height)))
+            var px = [UInt8](repeating: 0, count: tw * th * 4)
+            ci.render(small, toBitmap: &px, rowBytes: tw * 4, bounds: CGRect(x: 0, y: 0, width: tw, height: th),
+                      format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+            return stride(from: 0, to: px.count, by: 4).map { Float(px[$0]) + Float(px[$0 + 1]) + Float(px[$0 + 2]) }
+        }
+        // normalized cross-correlation: 1 = same picture, ~0 = unrelated; ignores lighting changes
+        func ncc(_ a: [Float], _ b: [Float]) -> Float {
+            let ma = a.reduce(0, +) / Float(a.count), mb = b.reduce(0, +) / Float(b.count)
+            var num: Float = 0, da: Float = 0, db: Float = 0
+            for k in a.indices { let x = a[k] - ma, y = b[k] - mb; num += x * y; da += x * x; db += y * y }
+            return da > 0 && db > 0 ? num / (da * db).squareRoot() : 0
         }
 
         func renderer(_ r: SCNSceneRenderer, nodeFor anchor: ARAnchor) -> SCNNode? {
@@ -187,14 +249,13 @@ struct ARContainer: UIViewRepresentable {
             if i % Panel.all.count == 0 { let c = Chart3D.node(); chart = c; node.addChildNode(c) } else { node.addChildNode(p) }
 
             nodes[a.identifier] = node
+            refThumbs[a.referenceImage.name ?? ""] = nil   // card may have been re-taught
             DispatchQueue.main.async { self.model.status = "Pinned ✓" }
             return node
         }
 
         func renderer(_ r: SCNSceneRenderer, didUpdate node: SCNNode, for anchor: ARAnchor) {
-            guard anchor is ARImageAnchor else { return }
-            let shown = nodes.values.filter { !$0.isHidden }.count
-            DispatchQueue.main.async { self.model.status = "\(shown) of \(self.model.cards.count) on the desk" }
+            _ = node
         }
     }
 }
