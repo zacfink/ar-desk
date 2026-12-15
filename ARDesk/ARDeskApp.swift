@@ -10,9 +10,13 @@ struct ARDeskApp: App {
 
 // Card test: teach it one card, then a live graph panel stands on that card.
 final class Model: ObservableObject {
-    @Published var hasCard = FileManager.default.fileExists(atPath: Model.cardURL.path)
+    @Published var cards = Model.savedCards()
+    @Published var teaching = Model.savedCards().isEmpty
     @Published var status = ""
-    static let cardURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("card.png")
+    static let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    static let maxCards = 4
+    static func url(_ i: Int) -> URL { dir.appendingPathComponent("card\(i).png") }
+    static func savedCards() -> [Int] { (0..<maxCards).filter { FileManager.default.fileExists(atPath: url($0).path) } }
     static let cardWidth: CGFloat = 0.0635          // poker card, metres. ponytail: fixed size, measure if tracking scale looks off
     weak var view: ARSCNView?
 }
@@ -23,7 +27,7 @@ struct ContentView: View {
         GeometryReader { geo in
             ZStack {
                 ARContainer(model: model)
-                if !model.hasCard {
+                if model.teaching {
                     // frame showing what gets captured (centre 50% of the camera image's width)
                     let shown = max(geo.size.width, geo.size.height * 0.75)
                     let w = shown * 0.5
@@ -33,20 +37,31 @@ struct ContentView: View {
                 }
                 VStack {
                     Spacer()
-                    Text(model.hasCard ? model.status : "Lay a card flat, fill the frame")
-                        .font(.headline).foregroundStyle(.white)
+                    Text(model.teaching ? "Card \(model.cards.count + 1): \(Panel.all[model.cards.count % Panel.all.count].name). Lay it flat, fill the frame" : model.status)
+                        .font(.headline).foregroundStyle(.white).multilineTextAlignment(.center)
                         .padding(10).background(.black.opacity(0.5), in: Capsule())
-                    Button(model.hasCard ? "New card" : "Use this card") {
-                        if model.hasCard { try? FileManager.default.removeItem(at: Model.cardURL); model.hasCard = false; restart(model) }
-                        else { capture(model) }
+                    HStack(spacing: 12) {
+                        if model.teaching {
+                            pill("Use this card") { capture(model) }
+                            if !model.cards.isEmpty { pill("Cancel", dim: true) { model.teaching = false } }
+                        } else {
+                            if model.cards.count < Model.maxCards { pill("Add card") { model.teaching = true; restart(model) } }
+                            pill("Reset", dim: true) {
+                                for i in 0..<Model.maxCards { try? FileManager.default.removeItem(at: Model.url(i)) }
+                                model.cards = []; model.teaching = true; restart(model)
+                            }
+                        }
                     }
-                    .font(.title3.bold()).padding(.horizontal, 28).padding(.vertical, 14)
-                    .background(Color(red: 0.06, green: 0.46, blue: 0.43), in: Capsule()).foregroundStyle(.white)
                     .padding(.bottom, 40)
                 }
             }
         }
     }
+}
+
+func pill(_ t: String, dim: Bool = false, _ a: @escaping () -> Void) -> some View {
+    Button(t, action: a).font(.title3.bold()).padding(.horizontal, 24).padding(.vertical, 14)
+        .background(dim ? Color.black.opacity(0.5) : Color(red: 0.06, green: 0.46, blue: 0.43), in: Capsule()).foregroundStyle(.white)
 }
 
 func capture(_ model: Model) {
@@ -56,31 +71,28 @@ func capture(_ model: Model) {
     let w = e.width * 0.5, h = w * 88 / 63
     let crop = CGRect(x: e.midX - w / 2, y: e.midY - h / 2, width: w, height: h)
     guard let cg = CIContext().createCGImage(img.cropped(to: crop), from: crop) else { return }
-    try? UIImage(cgImage: cg).pngData()?.write(to: Model.cardURL)
-    model.hasCard = true
+    guard let slot = (0..<Model.maxCards).first(where: { !model.cards.contains($0) }) else { return }
+    try? UIImage(cgImage: cg).pngData()?.write(to: Model.url(slot))
+    model.cards = Model.savedCards()
+    model.teaching = false
     restart(model)
 }
 
 func restart(_ model: Model) {
     guard let view = model.view else { return }
-    if model.hasCard, let ui = UIImage(contentsOfFile: Model.cardURL.path), let cg = ui.cgImage {
-        let ref = ARReferenceImage(cg, orientation: .up, physicalWidth: Model.cardWidth)
-        ref.name = "card"
-        ref.validate { err in
-            DispatchQueue.main.async {
-                if let err { model.status = "Card too plain: \(err.localizedDescription)"; return }
-                // World tracking keeps the panel where the card was when the card blurs out of recognition;
-                // tracked images still follow the card when it moves.
-                let c = ARWorldTrackingConfiguration()
-                c.detectionImages = [ref]
-                c.maximumNumberOfTrackedImages = 1
-                view.session.run(c, options: [.resetTracking, .removeExistingAnchors])
-                model.status = "Looking for your card…"
-            }
-        }
-    } else {
-        view.session.run(ARWorldTrackingConfiguration(), options: [.resetTracking, .removeExistingAnchors])
+    let refs: [ARReferenceImage] = model.cards.compactMap { i in
+        guard let cg = UIImage(contentsOfFile: Model.url(i).path)?.cgImage else { return nil }
+        let r = ARReferenceImage(cg, orientation: .up, physicalWidth: Model.cardWidth)
+        r.name = "\(i)"
+        return r
     }
+    // World tracking keeps panels where cards were when a card blurs out of recognition;
+    // tracked images still follow cards that move.
+    let c = ARWorldTrackingConfiguration()
+    c.detectionImages = Set(refs)
+    c.maximumNumberOfTrackedImages = Model.maxCards
+    view.session.run(c, options: [.resetTracking, .removeExistingAnchors])
+    model.status = refs.isEmpty ? "" : "Looking for \(refs.count) card\(refs.count == 1 ? "" : "s")…"
 }
 
 struct ARContainer: UIViewRepresentable {
@@ -99,20 +111,18 @@ struct ARContainer: UIViewRepresentable {
     final class Coord: NSObject, ARSCNViewDelegate {
         let model: Model
         init(_ m: Model) { model = m }
-        var cardNode: SCNNode?
-        var lastSeen: TimeInterval = 0
+        var nodes: [UUID: SCNNode] = [:]
+        var lastSeen: [UUID: TimeInterval] = [:]
 
         // Memory: the panel stays put while the card can't be recognized (blur, fast moves, looking away).
         // But if the card's spot is in view and steady for 2 s and still not recognized, the card is gone: hide.
         // ponytail: 2 s timeout guess, tune if it hides too eagerly or too late
         func renderer(_ r: SCNSceneRenderer, updateAtTime t: TimeInterval) {
-            guard let node = cardNode, let view = r as? ARSCNView,
-                  let anchor = view.anchor(for: node) as? ARImageAnchor else { return }
-            if anchor.isTracked { lastSeen = t; node.isHidden = false; return }
-            guard let pov = r.pointOfView, r.isNode(node, insideFrustumOf: pov) else { lastSeen = t; return }
-            if t - lastSeen > 2, !node.isHidden {
-                node.isHidden = true
-                DispatchQueue.main.async { self.model.status = "Card gone. Put it back" }
+            guard let view = r as? ARSCNView, let pov = r.pointOfView else { return }
+            for (id, node) in nodes {
+                guard let anchor = view.anchor(for: node) as? ARImageAnchor else { continue }
+                if anchor.isTracked || !r.isNode(node, insideFrustumOf: pov) { lastSeen[id] = t; node.isHidden = false; continue }
+                if t - (lastSeen[id] ?? t) > 2 { node.isHidden = true }
             }
         }
 
@@ -132,7 +142,8 @@ struct ARContainer: UIViewRepresentable {
             let panel = SCNPlane(width: pw, height: ph)
             panel.cornerRadius = 0.006
             let m = panel.firstMaterial!
-            m.diffuse.contents = GraphScene(size: CGSize(width: 700, height: 450))
+            let i = Int(a.referenceImage.name ?? "0") ?? 0
+            m.diffuse.contents = Panel.all[i % Panel.all.count].scene()
             m.diffuse.contentsTransform = SCNMatrix4Translate(SCNMatrix4MakeScale(1, -1, 1), 0, 1, 0) // SpriteKit is y-up
             m.isDoubleSided = true
             m.lightingModel = .constant
@@ -140,14 +151,15 @@ struct ARContainer: UIViewRepresentable {
             p.position = SCNVector3(0, Float(ph / 2) + 0.005, -Float(size.height / 2) - 0.01)
             node.addChildNode(p)
 
-            cardNode = node
-            DispatchQueue.main.async { self.model.status = "Pinned ✓ move the card" }
+            nodes[a.identifier] = node
+            DispatchQueue.main.async { self.model.status = "Pinned ✓" }
             return node
         }
 
         func renderer(_ r: SCNSceneRenderer, didUpdate node: SCNNode, for anchor: ARAnchor) {
-            guard let a = anchor as? ARImageAnchor else { return }
-            DispatchQueue.main.async { self.model.status = a.isTracked ? "Pinned ✓ move the card" : (node.isHidden ? "Card gone. Put it back" : "Holding position…") }
+            guard anchor is ARImageAnchor else { return }
+            let shown = nodes.values.filter { !$0.isHidden }.count
+            DispatchQueue.main.async { self.model.status = "\(shown) of \(self.model.cards.count) on the desk" }
         }
     }
 }
@@ -183,5 +195,34 @@ final class GraphScene: SKScene {
             i == 0 ? p.move(to: pt) : p.addLine(to: pt)
         }
         line.path = p
+    }
+}
+
+// Which panel each taught card opens, in teaching order. Sample content for now.
+struct Panel {
+    let name: String
+    let lines: [String]
+    static let all = [
+        Panel(name: "Live chart", lines: []),
+        Panel(name: "Music", lines: ["[Song title]", "[Artist]", "⏮   ⏸   ⏭"]),
+        Panel(name: "Calendar", lines: ["[Time] [Event]", "[Time] [Event]", "[Time] [Event]"]),
+        Panel(name: "Notifications", lines: ["Messages: [Preview]", "GitHub: [Preview]", "Mail: [Preview]"]),
+    ]
+    func scene() -> SKScene {
+        if lines.isEmpty { return GraphScene(size: CGSize(width: 700, height: 450)) }
+        let s = SKScene(size: CGSize(width: 700, height: 450))
+        s.backgroundColor = UIColor(white: 1, alpha: 0.92)
+        let ink = UIColor(red: 0.09, green: 0.09, blue: 0.11, alpha: 1)
+        let title = SKLabelNode(text: name)
+        title.fontName = "HelveticaNeue-Bold"; title.fontSize = 44; title.fontColor = UIColor(red: 0.06, green: 0.46, blue: 0.43, alpha: 1)
+        title.horizontalAlignmentMode = .left; title.position = CGPoint(x: 30, y: 370)
+        s.addChild(title)
+        for (k, l) in lines.enumerated() {
+            let n = SKLabelNode(text: l)
+            n.fontName = "HelveticaNeue-Medium"; n.fontSize = 36; n.fontColor = ink
+            n.horizontalAlignmentMode = .left; n.position = CGPoint(x: 30, y: 280 - CGFloat(k) * 80)
+            s.addChild(n)
+        }
+        return s
     }
 }
