@@ -69,8 +69,10 @@ func restart(_ model: Model) {
         ref.validate { err in
             DispatchQueue.main.async {
                 if let err { model.status = "Card too plain: \(err.localizedDescription)"; return }
-                let c = ARImageTrackingConfiguration()
-                c.trackingImages = [ref]
+                // World tracking keeps the panel where the card was when the card blurs out of recognition;
+                // tracked images still follow the card when it moves.
+                let c = ARWorldTrackingConfiguration()
+                c.detectionImages = [ref]
                 c.maximumNumberOfTrackedImages = 1
                 view.session.run(c, options: [.resetTracking, .removeExistingAnchors])
                 model.status = "Looking for your card…"
@@ -128,7 +130,7 @@ struct ARContainer: UIViewRepresentable {
 
         func renderer(_ r: SCNSceneRenderer, didUpdate node: SCNNode, for anchor: ARAnchor) {
             guard let a = anchor as? ARImageAnchor else { return }
-            DispatchQueue.main.async { self.model.status = a.isTracked ? "Pinned ✓ move the card" : "Lost the card…" }
+            DispatchQueue.main.async { self.model.status = a.isTracked ? "Pinned ✓ move the card" : "Holding position…" }
         }
     }
 }
