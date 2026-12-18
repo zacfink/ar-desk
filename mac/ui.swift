@@ -12,6 +12,11 @@ final class UIState: ObservableObject {
     @Published var cards: [Int: CardInfo] = [:]
     @Published var targets: [String] = []
     @Published var selected: Int?
+    @Published var liveFrame: NSImage?
+    func setLive(_ on: Bool) {
+        if !on { liveFrame = nil }
+        cast.q.async { cast.liveWanted = on; cast.lastLive = nil; cast.broadcast(0xF3, Data((on ? "1" : "0").utf8)) }
+    }
 
     func assign(_ card: Int, _ panel: Int) {
         cards[card]?.panel = panel
@@ -73,6 +78,7 @@ struct CardsView: View {
             }
         }
         .frame(minWidth: 820, minHeight: 540)
+        .toolbar { Button { menuBar.openLive() } label: { Label("Live View", systemImage: "video.fill") }.help("Show the iPhone's AR view live (share this window in FaceTime)") }
         .onAppear { if s.selected == nil { s.selected = s.cards.keys.min() } }
         .onChange(of: s.cards.count) { _, _ in if s.selected == nil { s.selected = s.cards.keys.min() } }
     }
@@ -119,6 +125,26 @@ struct CardsView: View {
     }
 }
 
+// Live View: the iPhone's screen, live. Share this window in FaceTime to demo AR Desk.
+struct LiveView: View {
+    @ObservedObject var s = ui
+    var body: some View {
+        ZStack {
+            Color.black
+            if let f = s.liveFrame {
+                Image(nsImage: f).resizable().aspectRatio(contentMode: .fit)
+            } else {
+                VStack(spacing: 12) {
+                    ProgressView().controlSize(.large)
+                    Text(s.connected ? "Starting live view…" : "Open AR Desk on your iPhone").font(.headline)
+                    if s.connected { Text("If the iPhone asks to record the screen, tap Allow.").font(.callout).foregroundStyle(.secondary) }
+                }.foregroundStyle(.white).padding()
+            }
+        }
+        .frame(minWidth: 300, minHeight: 520)
+    }
+}
+
 // Which Mac window a Mac screen card shows
 struct WindowPicker: View {
     let sid: Int
@@ -136,14 +162,31 @@ struct WindowPicker: View {
     }
 }
 
-final class MenuBar: NSObject {
+final class MenuBar: NSObject, NSWindowDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    var window: NSWindow?
+    var window: NSWindow?, liveWindow: NSWindow?
+    @objc func openLive() {
+        if liveWindow == nil {
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 860),
+                             styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+            w.title = "AR Desk Live View"; w.isReleasedWhenClosed = false; w.delegate = self
+            w.contentView = NSHostingView(rootView: LiveView())
+            w.contentAspectRatio = NSSize(width: 9, height: 19.5)   // iPhone 15 Pro portrait
+            w.setFrameAutosaveName("ARDeskLive")
+            if w.frame.origin == .zero { w.center() }
+            liveWindow = w
+        }
+        ui.setLive(true)
+        NSApp.activate(ignoringOtherApps: true)
+        liveWindow?.makeKeyAndOrderFront(nil)
+    }
+    func windowWillClose(_ n: Notification) { if (n.object as? NSWindow) === liveWindow { ui.setLive(false) } }
     override init() {
         super.init()
         item.button?.image = NSImage(systemSymbolName: "rectangle.portrait.on.rectangle.portrait", accessibilityDescription: "AR Desk")
         let m = NSMenu()
         m.addItem(withTitle: "Open AR Desk", action: #selector(open), keyEquivalent: ",").target = self
+        m.addItem(withTitle: "Live View", action: #selector(openLive), keyEquivalent: "l").target = self
         m.addItem(.separator())
         m.addItem(withTitle: "Quit AR Desk", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.menu = m
@@ -177,6 +220,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appMenu.addItem(withTitle: "Quit AR Desk", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu; main.addItem(appItem)
         let winItem = NSMenuItem(), winMenu = NSMenu(title: "Window")
+        winMenu.addItem(withTitle: "AR Desk", action: #selector(MenuBar.open), keyEquivalent: "1").target = menuBar
+        winMenu.addItem(withTitle: "Live View", action: #selector(MenuBar.openLive), keyEquivalent: "l").target = menuBar
+        winMenu.addItem(.separator())
         winMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         winMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         winItem.submenu = winMenu; main.addItem(winItem)

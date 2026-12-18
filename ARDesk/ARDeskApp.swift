@@ -28,6 +28,7 @@ final class Model: ObservableObject {
     var saveMap: (() -> Void)?
     var rebuild: ((String) -> Void)?           // swap what a card shows, in place
     @Published var recording = false
+    @Published var live = false                 // the Mac's Live View is watching: keep the screen clean
     @Published var headset = false              // phone-holder headset: same view in each eye
     static let mapURL = dir.appendingPathComponent("room.worldmap")
     static var mapLoaded = false
@@ -105,7 +106,7 @@ struct ContentView: View {
                                 .background(Color.red, in: Capsule()).foregroundStyle(.white)
                         }
                         Spacer()
-                        if !model.recording { Menu {
+                        if !model.recording && !model.live { Menu {
                             Button { toggleRecording(model) } label: { Label("Record demo", systemImage: "record.circle") }
                             Button { model.headset = true } label: { Label("Headset mode", systemImage: "visionpro") }
                             Toggle(isOn: Binding(get: { model.locked }, set: { model.locked = $0; UserDefaults.standard.set($0, forKey: "locked") })) {
@@ -140,7 +141,7 @@ struct ContentView: View {
                         model.cards = []; model.teaching = true; restart(model)
                     }
                 } message: { Text("You'll teach them again one by one.") }
-                if !model.recording {
+                if !model.recording && !model.live {
                 VStack(spacing: 14) {
                     Spacer()
                     let msg = model.teachingJoker ? "Joker: lay it flat, fill the frame" : model.teaching ? "Card \(model.cards.count + 1) · \(Panel.for(model.cards.count).name)\nLay it flat and fill the frame" : model.status
@@ -360,6 +361,7 @@ struct ARContainer: UIViewRepresentable {
             model = m
             super.init()
             m.rebuild = { [weak self] name in self?.rebuild(name) }
+            MacLink.shared.onLive = { [weak m] on in m?.live = on; if on { m?.status = "" } }
             MacLink.shared.onAssign = { [weak m] card in
                 guard let m else { return }
                 m.rebuild?("\(card)"); m.rebuild?("joker")
@@ -1185,10 +1187,34 @@ final class MacLink {
     var lastLook = ""
     var notifs: [String] = []
     var onAssign: ((Int) -> Void)?
+    var onLive: ((Bool) -> Void)?
+    // Live View on the Mac (for FaceTime demos): stream this screen ~12 fps while the Mac asks for it.
+    var liveOn = false, liveBusy = false, liveLast: CFTimeInterval = 0
+    let liveCI = CIContext()
+    func setLive(_ on: Bool) {   // main thread
+        guard on != liveOn else { return }
+        let r = RPScreenRecorder.shared()
+        liveOn = on; onLive?(on)
+        guard on else { r.stopCapture(); return }
+        r.startCapture(handler: { sb, type, _ in
+            guard type == .video, self.liveOn, !self.liveBusy, let px = sb.imageBuffer else { return }
+            let t = CACurrentMediaTime(); guard t - self.liveLast > 0.08 else { return }
+            self.liveLast = t; self.liveBusy = true
+            let ci = CIImage(cvPixelBuffer: px), k = 720 / ci.extent.width
+            let small = ci.transformed(by: CGAffineTransform(scaleX: k, y: k))
+            guard let jpg = self.liveCI.jpegRepresentation(of: small, colorSpace: CGColorSpaceCreateDeviceRGB(),
+                      options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.55]),
+                  let c = self.conn else { self.liveBusy = false; return }
+            // drop frames while one is still sending, so the picture never lags behind
+            c.send(content: Data(("live " + jpg.base64EncodedString() + "\n").utf8), completion: .contentProcessed { _ in self.liveBusy = false })
+        }, completionHandler: { err in
+            if err != nil { DispatchQueue.main.async { self.liveOn = false; self.onLive?(false) } }
+        })
+    }
     // One frame of the real screen (camera + panels + buttons) via ReplayKit in-app capture, sent to the Mac.
     func sendShot() {
         let r = RPScreenRecorder.shared()
-        guard !r.isRecording else { return }
+        guard !r.isRecording, !liveOn else { return }
         var sent = false
         r.startCapture(handler: { sb, type, _ in
             guard type == .video, !sent, let px = sb.imageBuffer else { return }
@@ -1266,6 +1292,7 @@ final class MacLink {
                 c.cancel()   // this path (e.g. loopback/AWDL copy of the service) can't reach it: try the next one
             case .failed, .cancelled:
                 print("link: \(st)")
+                DispatchQueue.main.async { self.setLive(false) }
                 if self.conn === c { self.conn = nil }
                 self.q.asyncAfter(deadline: .now() + 2) { if self.conn == nil { self.retry() } }
             default: break
@@ -1289,7 +1316,10 @@ final class MacLink {
             if n == 0 { self.readFrame(c); return }   // empty packet: nothing to show, keep the link
             c.receive(minimumIncompleteLength: n, maximumLength: n) { body, _, done, err in
                 guard let body, err == nil, !done else { print("link: body fail sid=\(sid) n=\(n) err=\(String(describing: err)) done=\(done)"); c.cancel(); return }
-                if sid == 0xF2 {   // the Mac asks for a screenshot of this screen (UI checks from the Mac)
+                if sid == 0xF3 {   // Mac Live View opened ("1") or closed ("0")
+                    let on = body.first == UInt8(ascii: "1")
+                    DispatchQueue.main.async { self.setLive(on) }
+                } else if sid == 0xF2 {   // the Mac asks for a screenshot of this screen (UI checks from the Mac)
                     DispatchQueue.main.async { self.sendShot() }
                 } else if sid == 0xF1 {   // "assign CARD PANEL" from the Mac app
                     let p = String(decoding: body, as: UTF8.self).split(separator: " ")

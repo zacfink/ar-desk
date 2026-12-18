@@ -35,6 +35,8 @@ final class Cast {
     let q = DispatchQueue(label: "cast")
     var feeds: [Feed] = []
     var looked = 0          // stream the phone is looking at
+    var liveWanted = false  // Live View window open (on q)
+    var lastLive: Data?
     var targets: [String] = (try? String(contentsOfFile: cfgPath, encoding: .utf8))?
         .split(separator: "\n", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) } ?? []
 
@@ -65,6 +67,7 @@ final class Cast {
     }
 
     func clientsChanged() {   // on q
+        if !clients.isEmpty, liveWanted { broadcast(0xF3, Data("1".utf8)) }   // phone (re)connected while Live View is open
         if !clients.isEmpty, feeds.isEmpty { Task { await self.startAll() } }
         else if !clients.isEmpty { sendTitles() }
         if clients.isEmpty, !feeds.isEmpty {
@@ -144,6 +147,13 @@ final class Cast {
     }
     func handle(_ line: String) {
         if line.hasPrefix("panels ") { let n = line.dropFirst(7).split(separator: "|").map(String.init); DispatchQueue.main.async { ui.panels = n }; return }
+        if line.hasPrefix("live ") {   // Live View frame from the phone
+            if let d = Data(base64Encoded: String(line.dropFirst(5))), let img = NSImage(data: d) {
+                lastLive = d
+                DispatchQueue.main.async { ui.liveFrame = img }
+            }
+            return
+        }
         if line.hasPrefix("shot ") {   // phone screenshot, asked for with `kill -USR1` (for checking the phone UI from the Mac)
             if let d = Data(base64Encoded: String(line.dropFirst(5))) {
                 try? d.write(to: URL(fileURLWithPath: NSHomeDirectory() + "/Library/Caches/ardesk-shot.jpg")); print("shot saved")
@@ -220,7 +230,11 @@ DispatchQueue.main.async { ui.targets = cast.targets }
 // kill -USR1 <pid>: ask the phone for a screenshot → ~/Library/Caches/ardesk-shot.jpg
 signal(SIGUSR1, SIG_IGN)
 let shotSignal = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: cast.q)
-shotSignal.setEventHandler { cast.broadcast(0xF2, Data("shot".utf8)) }
+shotSignal.setEventHandler {
+    // while Live View runs, the latest live frame is the screenshot
+    if cast.liveWanted, let d = cast.lastLive { try? d.write(to: URL(fileURLWithPath: NSHomeDirectory() + "/Library/Caches/ardesk-shot.jpg")); print("shot saved") }
+    else { cast.broadcast(0xF2, Data("shot".utf8)) }
+}
 shotSignal.resume()
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
