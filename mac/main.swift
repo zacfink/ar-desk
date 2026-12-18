@@ -3,7 +3,7 @@
 // Change it from the phone (air-tap ◀ ▶ above a screen) or here: ⌃⌥⌘T throws the front window onto the
 // card the phone is looking at.
 // Packets to the phone: 1-byte stream id, 4-byte big-endian length, body. id < 0x80: JPEG (~10 fps);
-// id ≥ 0x80: UTF-8 title of stream (id − 0x80). Phone → Mac: token (32 bytes), then lines "look N" / "next N" / "prev N".
+// id 0x80…0xEF: UTF-8 title of stream (id − 0x80); id 0xF0: notification lines (notifs.sh output, every 30 s). Phone → Mac: token (32 bytes), then lines "look N" / "next N" / "prev N".
 // Security: the phone must first send the 32-char token from ~/.config/deskcast/token or it's dropped.
 // Capture only runs while an approved phone is connected. Found via Bonjour (_ardesk._tcp).
 import AppKit
@@ -46,6 +46,22 @@ final class Cast {
         g.notify(queue: q) { done?() }
     }
     func sendTitles() { for f in feeds { broadcast(0x80 + f.sid, Data(f.title.utf8)) } }
+    // Notifications card: run notifs.sh (next to this binary) and send its lines while a phone is connected
+    let notifTimer = DispatchSource.makeTimerSource()
+    func startNotifs() {
+        let script = Bundle.main.path(forResource: "notifs", ofType: "sh")
+            ?? URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("notifs.sh").path
+        notifTimer.schedule(deadline: .now() + 1, repeating: 30)
+        notifTimer.setEventHandler {
+            guard self.q.sync(execute: { !self.clients.isEmpty }) else { return }
+            let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sh"); p.arguments = [script]
+            let out = Pipe(); p.standardOutput = out
+            guard (try? p.run()) != nil else { return }
+            let data = out.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
+            self.q.async { self.broadcast(0xF0, data) }
+        }
+        notifTimer.resume()
+    }
 
     func clientsChanged() {   // on q
         if !clients.isEmpty, feeds.isEmpty { Task { await self.startAll() } }
@@ -110,6 +126,7 @@ final class Cast {
             self.targets[sid] = name == "Whole screen" ? "screen" : name
             try? self.targets.joined(separator: "\n").write(toFile: cfgPath, atomically: true, encoding: .utf8)
             self.sendTitles()
+            let t = self.targets; DispatchQueue.main.async { ui.targets = t }
             print("stream \(sid) → \(name)")
         }
     }
@@ -122,6 +139,14 @@ final class Cast {
         await retarget(sid, to: names[(i + dir + names.count) % names.count])
     }
     func handle(_ line: String) {
+        if line.hasPrefix("panels ") { let n = line.dropFirst(7).split(separator: "|").map(String.init); DispatchQueue.main.async { ui.panels = n }; return }
+        if line.hasPrefix("card ") {   // "card I P <base64 jpeg>": a taught card's photo and what it shows
+            let p = line.split(separator: " ", maxSplits: 3)
+            if p.count == 4, let i = Int(p[1]), let k = Int(p[2]), let d = Data(base64Encoded: String(p[3])), let img = NSImage(data: d) {
+                DispatchQueue.main.async { ui.cards[i] = CardInfo(id: i, panel: k, image: img) }
+            }
+            return
+        }
         let p = line.split(separator: " "); guard p.count == 2, let sid = Int(p[1]), sid >= 0, sid < streams else { return }
         switch p[0] {
         case "look": looked = sid
@@ -131,12 +156,12 @@ final class Cast {
         }
     }
     func read(_ c: NWConnection, _ buf: Data = Data()) {
-        c.receive(minimumIncompleteLength: 1, maximumLength: 256) { data, _, done, err in
+        c.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, done, err in
             var b = buf + (data ?? Data())
             while let nl = b.firstIndex(of: 10) {
                 self.handle(String(decoding: b[b.startIndex..<nl], as: UTF8.self)); b = Data(b[(nl + 1)...])
             }
-            if err == nil, !done, b.count < 1024 { self.read(c, b) }
+            if err == nil, !done, b.count < 4_000_000 { self.read(c, b) }
         }
     }
 }
@@ -154,16 +179,18 @@ listener.newConnectionHandler = { c in
         case .ready:
             c.receive(minimumIncompleteLength: 32, maximumLength: 32) { data, _, _, _ in
                 guard let data, String(decoding: data, as: UTF8.self) == token else { print("rejected a connection (bad token)"); c.cancel(); return }
-                cast.clients.append(c); print("phone connected"); cast.clientsChanged(); cast.read(c)
+                cast.clients.append(c); print("phone connected"); DispatchQueue.main.async { ui.connected = true }; cast.clientsChanged(); cast.read(c)
+                DispatchQueue.global().async { cast.notifTimer.schedule(deadline: .now() + 0.5, repeating: 30) }   // fresh lines right away
             }
         case .failed, .cancelled:
-            cast.q.async { if cast.clients.contains(where: { $0 === c }) { cast.clients.removeAll { $0 === c }; print("phone left"); cast.clientsChanged() } }
+            cast.q.async { if cast.clients.contains(where: { $0 === c }) { cast.clients.removeAll { $0 === c }; print("phone left"); let n = cast.clients.count; DispatchQueue.main.async { ui.connected = n > 0 }; cast.clientsChanged() } }
         default: break
         }
     }
     c.start(queue: cast.q)
 }
 listener.start(queue: cast.q)
+cast.startNotifs()
 
 // ⌃⌥⌘T: throw the front window onto the card the phone is looking at
 var hk: EventHotKeyRef?
@@ -179,6 +206,10 @@ InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
 RegisterEventHotKey(UInt32(kVK_ANSI_T), UInt32(controlKey | optionKey | cmdKey), EventHotKeyID(signature: 0x64736b63, id: 1), GetApplicationEventTarget(), 0, &hk)
 
 print("ready: waiting for AR Desk (capture starts when the phone connects); ⌃⌥⌘T throws the front window")
+DispatchQueue.main.async { ui.targets = cast.targets }
 let app = NSApplication.shared
-app.setActivationPolicy(.prohibited)
+app.setActivationPolicy(.accessory)
+let menuBar = MenuBar()
+let appDelegate = AppDelegate()
+app.delegate = appDelegate
 app.run()

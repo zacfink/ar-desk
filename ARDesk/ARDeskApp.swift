@@ -26,7 +26,9 @@ final class Model: ObservableObject {
     @Published var jokerShown = false
     var saveSetup: (() -> Void)?
     var saveMap: (() -> Void)?
+    var rebuild: ((String) -> Void)?           // swap what a card shows, in place
     @Published var recording = false
+    @Published var headset = false              // phone-holder headset: same view in each eye
     static let mapURL = dir.appendingPathComponent("room.worldmap")
     static var mapLoaded = false
     static func savedCards() -> [Int] { (0..<maxCards).filter { FileManager.default.fileExists(atPath: url($0).path) } }
@@ -45,11 +47,13 @@ final class Model: ObservableObject {
 struct ContentView: View {
     @StateObject var model = Model()
     @AppStorage("seenHelp") var seenHelp = false
+    @State var confirmReset = false
     @Environment(\.scenePhase) var phase
     var body: some View {
         content
             .onChange(of: phase) { _, p in if p != .active { model.saveMap?() } }
-            .onAppear { UIApplication.shared.isIdleTimerDisabled = true }   // hands-free: never auto-lock
+            .onAppear { UIApplication.shared.isIdleTimerDisabled = true; MacLink.shared.start() }   // hands-free: never auto-lock; find the Mac app
+            .onChange(of: model.cards) { _, _ in MacLink.shared.sendCards() }
             .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
                 // heat guard: 4K + LiDAR + Vision run hot; drop to 1080p without losing your panels
                 let t = ProcessInfo.processInfo.thermalState
@@ -61,45 +65,83 @@ struct ContentView: View {
     var content: some View {
         GeometryReader { geo in
             ZStack {
+                // Headset: top half = one eye, bottom half = the other (portrait halves look right whichever way the
+                // phone sits sideways in the holder). Mono: both eyes get the same camera view.
+                // ponytail: no per-eye offset; add a ±32 mm camera shift per eye if panels feel flat
+                let eyeH = model.headset ? geo.size.height / 2 - 2 : geo.size.height
+                if model.headset { Color.black }
                 ARContainer(model: model)
+                    .frame(width: geo.size.width, height: eyeH)
+                    .position(x: geo.size.width / 2, y: model.headset ? geo.size.height / 4 - 1 : geo.size.height / 2)
+                if model.headset {
+                    EyeView(model: model)
+                        .frame(width: geo.size.width, height: eyeH)
+                        .position(x: geo.size.width / 2, y: geo.size.height * 3 / 4 + 1)
+                    ForEach([0.25, 0.75], id: \.self) { f in
+                        Text(model.status).font(.caption.bold()).foregroundStyle(.white)
+                            .padding(6).background(.black.opacity(0.5), in: Capsule())
+                            .position(x: geo.size.width / 2, y: geo.size.height * f + eyeH * 0.35)
+                    }
+                    // hold anywhere for a second to leave headset mode
+                    Color.clear.contentShape(Rectangle())
+                        .onLongPressGesture(minimumDuration: 1) { model.headset = false }
+                }
+                if !model.headset {
                 if model.teaching || model.teachingJoker {
                     // frame showing what gets captured (centre 50% of the camera image's width)
                     let shown = max(geo.size.width, geo.size.height * Model.imageAspect)
                     let w = shown * 0.5
-                    RoundedRectangle(cornerRadius: 10).stroke(.white, lineWidth: 3)
-                        .frame(width: w, height: w * 88 / 63)
+                    CornerBrackets().stroke(.white, style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                        .frame(width: w, height: w * 88 / 63).shadow(radius: 4)
                         .position(x: geo.size.width / 2, y: geo.size.height / 2)
                 }
                 if !seenHelp { help }
+                // Top: one glass menu instead of a row of buttons (less clutter in the camera view, like visionOS ornaments)
                 VStack {
-                    HStack {
-                        // record the AR view (for the demo video); saved via the share sheet when you stop
-                        Button(model.recording ? "■ Stop" : "● Rec") { toggleRecording(model) }
-                            .font(.footnote.bold()).padding(.horizontal, 14).padding(.vertical, 8)
-                            .background(model.recording ? Color.red : Color.black.opacity(0.5), in: Capsule()).foregroundStyle(.white)
+                    HStack(spacing: 10) {
+                        if model.recording {
+                            Button { toggleRecording(model) } label: { Label("Stop", systemImage: "stop.fill") }
+                                .font(.footnote.bold()).padding(.horizontal, 14).padding(.vertical, 10)
+                                .background(Color.red, in: Capsule()).foregroundStyle(.white)
+                        }
                         Spacer()
-                        Button(model.locked ? "Locked" : "Follow") {
-                            model.locked.toggle()
-                            UserDefaults.standard.set(model.locked, forKey: "locked")
+                        Menu {
+                            Button { toggleRecording(model) } label: { Label("Record demo", systemImage: "record.circle") }
+                            Button { model.headset = true } label: { Label("Headset mode", systemImage: "visionpro") }
+                            Toggle(isOn: Binding(get: { model.locked }, set: { model.locked = $0; UserDefaults.standard.set($0, forKey: "locked") })) {
+                                Label("Lock panels in place", systemImage: "lock")
+                            }
+                            Toggle(isOn: Binding(get: { model.fixedFocus }, set: { model.fixedFocus = $0; UserDefaults.standard.set($0, forKey: "fixedFocus"); restart(model) })) {
+                                Label("Fixed focus", systemImage: "camera.metering.center.weighted")
+                            }
+                            Button { seenHelp = false } label: { Label("How it works", systemImage: "questionmark.circle") }
+                            Divider()
+                            Button(role: .destructive) { confirmReset = true } label: { Label("Forget all cards", systemImage: "trash") }
+                        } label: {
+                            Image(systemName: "ellipsis").font(.title3.bold()).frame(width: 48, height: 48)
+                                .background(.ultraThinMaterial, in: Circle()).foregroundStyle(.white)
                         }
-                        .font(.footnote.bold()).padding(.horizontal, 14).padding(.vertical, 8)
-                        .background(.black.opacity(0.5), in: Capsule()).foregroundStyle(.white)
-                        Button(model.fixedFocus ? "Focus: fixed" : "Focus: auto") {
-                            model.fixedFocus.toggle()
-                            UserDefaults.standard.set(model.fixedFocus, forKey: "fixedFocus")
-                            restart(model)
-                        }
-                        .font(.footnote.bold()).padding(.horizontal, 14).padding(.vertical, 8)
-                        .background(.black.opacity(0.5), in: Capsule()).foregroundStyle(.white)
                     }
                     Spacer()
                 }
-                .padding(.top, 60).padding(.trailing, 16)
-                VStack {
+                .padding(.top, 60).padding(.horizontal, 16)
+                .environment(\.colorScheme, .dark)
+                .confirmationDialog("Forget all cards?", isPresented: $confirmReset, titleVisibility: .visible) {
+                    Button("Forget all cards", role: .destructive) {
+                        for i in 0..<Model.maxCards { try? FileManager.default.removeItem(at: Model.url(i)) }
+                        try? FileManager.default.removeItem(at: Model.jokerURL); model.hasJoker = false
+                        model.cards = []; model.teaching = true; restart(model)
+                    }
+                } message: { Text("You'll teach them again one by one.") }
+                VStack(spacing: 14) {
                     Spacer()
-                    Text(model.teachingJoker ? "Joker: lay it flat, fill the frame" : model.teaching ? "Card \(model.cards.count + 1): \(Panel.all[model.cards.count % Panel.all.count].name). Lay it flat, fill the frame" : model.status)
-                        .font(.headline).foregroundStyle(.white).multilineTextAlignment(.center)
-                        .padding(10).background(.black.opacity(0.5), in: Capsule())
+                    let msg = model.teachingJoker ? "Joker: lay it flat, fill the frame" : model.teaching ? "Card \(model.cards.count + 1) · \(Panel.for(model.cards.count).name)\nLay it flat and fill the frame" : model.status
+                    if !msg.isEmpty {
+                        Text(msg).font(.subheadline.weight(.semibold)).foregroundStyle(.white).multilineTextAlignment(.center)
+                            .padding(.horizontal, 16).padding(.vertical, 10)
+                            .background(.ultraThinMaterial, in: Capsule()).environment(\.colorScheme, .dark)
+                            .animation(.easeOut(duration: 0.2), value: msg)
+                    }
                     HStack(spacing: 12) {
                         if model.teachingJoker {
                             pill("Use joker") { capture(model) }
@@ -111,18 +153,40 @@ struct ContentView: View {
                             if model.cards.count < Model.maxCards { pill("Add card") { model.teaching = true; restart(model) } }
                             if !model.hasJoker { pill("Joker", dim: true) { model.teachingJoker = true } }
                             if model.jokerShown { pill("Save setup", dim: true) { model.saveSetup?() } }
-                            pill("Reset", dim: true) {
-                                for i in 0..<Model.maxCards { try? FileManager.default.removeItem(at: Model.url(i)) }
-                                try? FileManager.default.removeItem(at: Model.jokerURL); model.hasJoker = false
-                                model.cards = []; model.teaching = true; restart(model)
-                            }
                         }
                     }
                     .padding(.bottom, 40)
                 }
+                }
             }
         }
     }
+}
+
+// Scanner-style corners for the teach frame
+struct CornerBrackets: Shape {
+    func path(in r: CGRect) -> Path {
+        var p = Path(); let l = min(r.width, r.height) * 0.18
+        for (c, dx, dy) in [(CGPoint(x: r.minX, y: r.minY), 1.0, 1.0), (CGPoint(x: r.maxX, y: r.minY), -1.0, 1.0),
+                            (CGPoint(x: r.minX, y: r.maxY), 1.0, -1.0), (CGPoint(x: r.maxX, y: r.maxY), -1.0, -1.0)] {
+            p.move(to: CGPoint(x: c.x + dx * l, y: c.y)); p.addLine(to: c); p.addLine(to: CGPoint(x: c.x, y: c.y + dy * l))
+        }
+        return p
+    }
+}
+
+// The second eye: a plain SceneKit view of the same scene from the AR camera.
+// (An ARSession drives only one ARSCNView, so a second ARSCNView on it crashes.)
+struct EyeView: UIViewRepresentable {
+    let model: Model
+    func makeUIView(context: Context) -> SCNView {
+        let v = SCNView()
+        v.rendersContinuously = true
+        v.preferredFramesPerSecond = 60
+        if let main = model.view { v.scene = main.scene; v.pointOfView = main.pointOfView }
+        return v
+    }
+    func updateUIView(_ v: SCNView, context: Context) {}
 }
 
 extension ContentView {
@@ -136,7 +200,7 @@ extension ContentView {
             Label("Put down the Joker to bring up your whole setup", systemImage: "square.grid.2x2")
             Button("Got it") { seenHelp = true }
                 .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 12)
-                .background(Color(red: 0.06, green: 0.46, blue: 0.43), in: Capsule()).foregroundStyle(.white)
+                .background(Color(red: 0.36, green: 0.90, blue: 0.80), in: Capsule()).foregroundStyle(.black)
         }
         .padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24)).padding(24)
     }
@@ -158,6 +222,12 @@ func toggleRecording(_ model: Model) {
         r.startRecording { err in DispatchQueue.main.async { model.recording = err == nil } }
     }
 }
+enum Haptics {
+    static let light = UIImpactFeedbackGenerator(style: .light), rigid = UIImpactFeedbackGenerator(style: .rigid)
+    static func soft() { DispatchQueue.main.async { light.impactOccurred(intensity: 0.6) } }
+    static func tap() { DispatchQueue.main.async { rigid.impactOccurred() } }
+}
+
 final class PreviewCloser: NSObject, RPPreviewViewControllerDelegate {
     static let shared = PreviewCloser()
     func previewControllerDidFinish(_ c: RPPreviewViewController) { c.dismiss(animated: true) }
@@ -165,7 +235,8 @@ final class PreviewCloser: NSObject, RPPreviewViewControllerDelegate {
 
 func pill(_ t: String, dim: Bool = false, _ a: @escaping () -> Void) -> some View {
     Button(t, action: a).font(.title3.bold()).padding(.horizontal, 24).padding(.vertical, 14)
-        .background(dim ? Color.black.opacity(0.5) : Color(red: 0.06, green: 0.46, blue: 0.43), in: Capsule()).foregroundStyle(.white)
+        .background(dim ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(Color(red: 0.36, green: 0.90, blue: 0.80)), in: Capsule())
+        .foregroundStyle(dim ? Color.white : Color.black).environment(\.colorScheme, .dark)
 }
 
 func capture(_ model: Model) {
@@ -273,7 +344,25 @@ struct ARContainer: UIViewRepresentable {
 
     final class Coord: NSObject, ARSCNViewDelegate, ARSessionDelegate {
         let model: Model
-        init(_ m: Model) { model = m }
+        init(_ m: Model) {
+            model = m
+            super.init()
+            m.rebuild = { [weak self] name in self?.rebuild(name) }
+            MacLink.shared.onAssign = { [weak m] card in
+                guard let m else { return }
+                m.rebuild?("\(card)"); m.rebuild?("joker")
+                m.status = "Card \(card + 1) → \(Panel.for(card).name)"
+            }
+        }
+        // Rebuild a card's panel with its current assignment, keeping where it sits.
+        func rebuild(_ name: String) {
+            guard let old = cardNodes[name] else { return }
+            if let c = chart, c.parent === old || c.parent?.parent === old { chart = nil }
+            screens.removeAll { $0.parent === old || $0.parent?.parent === old }
+            let fresh = name == "joker" ? makeSetupNode() : makeCardNode(name)
+            old.childNodes.forEach { $0.removeFromParentNode() }
+            fresh.childNodes.forEach { n in n.opacity = 0; old.addChildNode(n); n.runAction(.fadeIn(duration: 0.25)) }
+        }
         var chart: SCNNode?
         var screens: [SCNNode] = []
 
@@ -417,7 +506,7 @@ struct ARContainer: UIViewRepresentable {
             // tap = finger at (or past) the panel while on a button it has been on for 0.12 s; once per push
             if !touching, gap < 0.03, let name = hoverName, frame.timestamp - hoverSince > 0.12 {
                 touching = true
-                scene.tap(name)
+                scene.tap(name); Haptics.tap()
                 model.status = "Tapped \(name)"
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             } else if touching, gap > 0.06 { touching = false }   // pulled back: ready for the next tap
@@ -506,8 +595,10 @@ struct ARContainer: UIViewRepresentable {
             if name == "joker" { model.jokerShown = on; model.saveSetup = { [weak self] in self?.saveSetup(); self?.saveMap() } }
             model.saveMap = { [weak self] in self?.saveMap() }
             if on {
-                shown.insert(name); node.isHidden = false
-                node.runAction(.fadeIn(duration: 0.2), forKey: "fade")
+                shown.insert(name); node.isHidden = false; node.scale = SCNVector3(0.94, 0.94, 0.94)
+                let grow = SCNAction.scale(to: 1, duration: 0.3); grow.timingMode = .easeOut
+                node.runAction(.group([.fadeIn(duration: 0.25), grow]), forKey: "fade")
+                Haptics.soft()
                 model.status = "Pinned ✓"
             } else {
                 shown.remove(name)
@@ -761,7 +852,7 @@ struct ARContainer: UIViewRepresentable {
 
             // teal outline hugging the card
             let outline = SCNPlane(width: size.width * 1.06, height: size.height * 1.06)
-            outline.firstMaterial?.diffuse.contents = UIColor(red: 0.06, green: 0.46, blue: 0.43, alpha: 0.35)
+            outline.firstMaterial?.diffuse.contents = Look.accent.withAlphaComponent(0.3)
             let o = SCNNode(geometry: outline); o.eulerAngles.x = -.pi / 2
             if showOutline { node.addChildNode(o) }
 
@@ -771,7 +862,7 @@ struct ARContainer: UIViewRepresentable {
             panel.cornerRadius = 0.006
             let m = panel.firstMaterial!
             let i = Int(name) ?? 0
-            m.diffuse.contents = Panel.all[i % Panel.all.count].scene()
+            m.diffuse.contents = Panel.for(i).scene()
             m.diffuse.contentsTransform = SCNMatrix4Translate(SCNMatrix4MakeScale(1, -1, 1), 0, 1, 0) // SpriteKit is y-up
             m.isDoubleSided = true
             m.lightingModel = .constant
@@ -783,7 +874,7 @@ struct ARContainer: UIViewRepresentable {
             // always turn to face you (around the vertical axis only, so it stays upright)
             let face = SCNBillboardConstraint(); face.freeAxes = .Y
             p.constraints = [face]
-            if let sid = Panel.all[i % Panel.all.count].stream {
+            if let sid = Panel.for(i).stream {
                 // your Mac, live: a bigger 16:10 screen, fed by deskcast on the Mac
                 let mw: CGFloat = 0.26, mh: CGFloat = 0.1625
                 let plane = SCNPlane(width: mw, height: mh)
@@ -805,12 +896,22 @@ struct ARContainer: UIViewRepresentable {
                 MacLink.shared.start()
             }
             // card 1 = a real 3D chart standing on the card; the rest = flat panels
-            if i % Panel.all.count == 0 { let c = Chart3D.node(); chart = c; node.addChildNode(c) } else { node.addChildNode(p) }
+            if Panel.for(i).lines.isEmpty { let c = Chart3D.node(); chart = c; node.addChildNode(c) } else { node.addChildNode(p) }
             refThumbs[name] = nil   // card may have been re-taught
             return node
         }
 
     }
+}
+
+// One look for every panel: dark glass, white type, one accent (visionOS-style: legible over any background).
+enum Look {
+    static let glass = UIColor(white: 0.07, alpha: 0.80)
+    static let ink = UIColor.white
+    static let dim = UIColor(white: 1, alpha: 0.62)
+    static let chip = UIColor(white: 1, alpha: 0.14)
+    static let accent = UIColor(red: 0.36, green: 0.90, blue: 0.80, alpha: 1)
+    static let bold = "AvenirNext-Bold", medium = "AvenirNext-Medium"
 }
 
 // A live line graph (random walk) so the panel visibly updates.
@@ -821,12 +922,12 @@ final class GraphScene: SKScene {
 
     override init(size: CGSize) {
         super.init(size: size)
-        backgroundColor = UIColor(white: 1, alpha: 0.92)
-        line.strokeColor = UIColor(red: 0.06, green: 0.46, blue: 0.43, alpha: 1)
+        backgroundColor = Look.glass
+        line.strokeColor = Look.accent
         line.lineWidth = 6; line.lineJoin = .round
         addChild(line)
-        title.fontName = "HelveticaNeue-Bold"; title.fontSize = 40
-        title.fontColor = UIColor(red: 0.09, green: 0.09, blue: 0.11, alpha: 1)
+        title.fontName = Look.bold; title.fontSize = 40
+        title.fontColor = Look.ink
         title.horizontalAlignmentMode = .left
         title.position = CGPoint(x: 30, y: size.height - 60)
         addChild(title)
@@ -859,21 +960,31 @@ struct Panel {
         Panel(name: "Mac window 1", lines: ["mac"]),   // windows listed in ~/.config/deskcast/windows on the Mac
         Panel(name: "Mac window 2", lines: ["mac"]),
     ]
+    // What card i shows: chosen in the Mac app, else teaching order.
+    static var assign: [String: Int] = UserDefaults.standard.dictionary(forKey: "assign") as? [String: Int] ?? [:]
+    static func `for`(_ card: Int) -> Panel {
+        let k = assign["\(card)"] ?? card
+        return all[(k % all.count + all.count) % all.count]
+    }
+    static func set(_ card: Int, _ panel: Int) {
+        assign["\(card)"] = panel; UserDefaults.standard.set(assign, forKey: "assign")
+    }
     // stream number deskcast sends for this panel: 0 = whole screen, 1… = the windows
     var stream: Int? { name == "Mac screen" ? 0 : name.hasPrefix("Mac window ") ? Int(name.dropFirst(11)) : nil }
     func scene() -> SKScene {
         if lines.isEmpty { return GraphScene(size: CGSize(width: 700, height: 450)) }
         if name == "Calendar" { return CalendarScene(size: CGSize(width: 700, height: 450)) }
+        if name == "Notifications" { return NotifScene(size: CGSize(width: 700, height: 450)) }
         let s = SKScene(size: CGSize(width: 700, height: 450))
-        s.backgroundColor = UIColor(white: 1, alpha: 0.92)
-        let ink = UIColor(red: 0.09, green: 0.09, blue: 0.11, alpha: 1)
+        s.backgroundColor = Look.glass
+        let ink = Look.ink
         let title = SKLabelNode(text: name)
-        title.fontName = "HelveticaNeue-Bold"; title.fontSize = 44; title.fontColor = UIColor(red: 0.06, green: 0.46, blue: 0.43, alpha: 1)
+        title.fontName = Look.bold; title.fontSize = 44; title.fontColor = Look.dim
         title.horizontalAlignmentMode = .left; title.position = CGPoint(x: 30, y: 370)
         s.addChild(title)
         for (k, l) in lines.enumerated() {
             let n = SKLabelNode(text: l)
-            n.fontName = "HelveticaNeue-Medium"; n.fontSize = 36; n.fontColor = ink
+            n.fontName = Look.medium; n.fontSize = 36; n.fontColor = ink
             n.horizontalAlignmentMode = .left; n.position = CGPoint(x: 30, y: 280 - CGFloat(k) * 80)
             s.addChild(n)
         }
@@ -909,6 +1020,35 @@ enum Chart3D {
     }
 }
 
+// Latest Messages / Mail / GitHub from the Mac (deskcast runs mac/notifs.sh every 30 s).
+final class NotifScene: SKScene {
+    static let all = NSHashTable<NotifScene>.weakObjects()
+    var rows: [SKLabelNode] = []
+    override init(size: CGSize) {
+        super.init(size: size)
+        backgroundColor = Look.glass
+        let title = SKLabelNode(text: "Notifications")
+        title.fontName = Look.bold; title.fontSize = 44; title.fontColor = Look.dim
+        title.horizontalAlignmentMode = .left; title.position = CGPoint(x: 30, y: 370)
+        addChild(title)
+        for k in 0..<3 {
+            let n = SKLabelNode(text: "")
+            n.fontName = Look.medium; n.fontSize = 28; n.fontColor = Look.ink
+            n.horizontalAlignmentMode = .left; n.position = CGPoint(x: 30, y: 280 - CGFloat(k) * 90)
+            n.numberOfLines = 2; n.preferredMaxLayoutWidth = 640; n.verticalAlignmentMode = .center
+            addChild(n); rows.append(n)
+        }
+        NotifScene.all.add(self)
+        show(MacLink.shared.notifs)
+        MacLink.shared.start()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    func show(_ lines: [String]) {
+        let ls = lines.isEmpty ? ["Waiting for your Mac…"] : lines
+        for (k, r) in rows.enumerated() { r.text = k < ls.count ? ls[k] : "" }
+    }
+}
+
 // Today's and tomorrow's events from the iPhone calendar.
 // A panel scene with buttons you can tap in the air (named SKNodes).
 protocol Tappable: SKScene { func tap(_ name: String) }
@@ -921,16 +1061,16 @@ final class MacBar: SKScene, Tappable {
     init(_ sid: Int) {
         self.sid = sid
         super.init(size: CGSize(width: 930, height: 100))
-        backgroundColor = UIColor(white: 0.1, alpha: 0.85)
+        backgroundColor = Look.glass
         for (n, x, t) in [("prev", 60.0, "◀"), ("next", 870.0, "▶")] {
             let b = SKShapeNode(rectOf: CGSize(width: 100, height: 80), cornerRadius: 16)
-            b.fillColor = UIColor(red: 1, green: 0.31, blue: 0.71, alpha: 1); b.strokeColor = .clear
+            b.fillColor = Look.chip; b.strokeColor = .clear
             b.name = n; b.position = CGPoint(x: x, y: 50)
-            let l = SKLabelNode(text: t); l.fontSize = 44; l.fontName = "HelveticaNeue-Bold"; l.verticalAlignmentMode = .center
+            let l = SKLabelNode(text: t); l.fontSize = 44; l.fontName = Look.bold; l.verticalAlignmentMode = .center
             b.addChild(l); addChild(b)
         }
         title.text = MacLink.shared.titles[sid] ?? (sid == 0 ? "Whole screen" : "Window \(sid)")
-        title.fontName = "HelveticaNeue-Bold"; title.fontSize = 40; title.fontColor = .white
+        title.fontName = Look.bold; title.fontSize = 40; title.fontColor = .white
         title.verticalAlignmentMode = .center; title.position = CGPoint(x: 465, y: 50)
         addChild(title)
         MacBar.all.add(self)
@@ -943,7 +1083,7 @@ func button(_ text: String, name: String, at p: CGPoint) -> SKShapeNode {
     let b = SKShapeNode(rectOf: CGSize(width: 170, height: 64), cornerRadius: 32)
     b.name = name; b.position = p; b.lineWidth = 0
     let l = SKLabelNode(text: text)
-    l.fontName = "HelveticaNeue-Bold"; l.fontSize = 28; l.verticalAlignmentMode = .center; l.name = name
+    l.fontName = Look.bold; l.fontSize = 28; l.verticalAlignmentMode = .center; l.name = name
     b.addChild(l)
     return b
 }
@@ -959,21 +1099,20 @@ final class CalendarScene: SKScene, Tappable {
         styleButtons()
     }
     func styleButtons() {
-        let teal = UIColor(red: 0.06, green: 0.46, blue: 0.43, alpha: 1)
         for b in buttons {
             let on = (b.name == "tomorrow") == (day == 1)
-            b.fillColor = on ? teal : UIColor(white: 0.88, alpha: 1)
-            (b.children.first as? SKLabelNode)?.fontColor = on ? .white : UIColor(white: 0.2, alpha: 1)
+            b.fillColor = on ? Look.accent : Look.chip
+            (b.children.first as? SKLabelNode)?.fontColor = on ? UIColor(white: 0.05, alpha: 1) : .white
         }
     }
     var labels: [SKLabelNode] = []
 
     override init(size: CGSize) {
         super.init(size: size)
-        backgroundColor = UIColor(white: 1, alpha: 0.92)
+        backgroundColor = Look.glass
         let title = SKLabelNode(text: "Calendar")
-        title.fontName = "HelveticaNeue-Bold"; title.fontSize = 44
-        title.fontColor = UIColor(red: 0.06, green: 0.46, blue: 0.43, alpha: 1)
+        title.fontName = Look.bold; title.fontSize = 44
+        title.fontColor = Look.dim
         title.horizontalAlignmentMode = .left; title.position = CGPoint(x: 30, y: 370)
         addChild(title)
         buttons = [button("Today", name: "today", at: CGPoint(x: 410, y: 385)), button("Tomorrow", name: "tomorrow", at: CGPoint(x: 595, y: 385))]
@@ -981,8 +1120,8 @@ final class CalendarScene: SKScene, Tappable {
         styleButtons()
         for k in 0..<4 {
             let n = SKLabelNode(text: k == 0 ? "Loading…" : "")
-            n.fontName = "HelveticaNeue-Medium"; n.fontSize = 32
-            n.fontColor = UIColor(red: 0.09, green: 0.09, blue: 0.11, alpha: 1)
+            n.fontName = Look.medium; n.fontSize = 32
+            n.fontColor = Look.ink
             n.horizontalAlignmentMode = .left; n.position = CGPoint(x: 30, y: 290 - CGFloat(k) * 72)
             addChild(n); labels.append(n)
         }
@@ -1021,6 +1160,22 @@ final class MacLink {
     let q = DispatchQueue(label: "maclink")
     var titles: [Int: String] = [:]
     var lastLook = ""
+    var notifs: [String] = []
+    var onAssign: ((Int) -> Void)?
+    // Tell the Mac app which cards exist (photo + what each shows) so you can choose there.
+    func sendCards() {
+        q.async {
+            guard self.conn != nil else { return }
+            self.send("panels " + Panel.all.map(\.name).joined(separator: "|"))
+            for i in Model.savedCards() {
+                guard let img = UIImage(contentsOfFile: Model.url(i).path) else { continue }
+                let w: CGFloat = 180, h = w * img.size.height / max(img.size.width, 1)
+                let small = UIGraphicsImageRenderer(size: CGSize(width: w, height: h)).image { _ in img.draw(in: CGRect(x: 0, y: 0, width: w, height: h)) }
+                let k = Panel.assign["\(i)"] ?? i
+                if let jpg = small.jpegData(compressionQuality: 0.7) { self.send("card \(i) \(k) " + jpg.base64EncodedString()) }
+            }
+        }
+    }
     func send(_ line: String) {
         if line.hasPrefix("look") { lastLook = line }
         conn?.send(content: Data((line + "\n").utf8), completion: .contentProcessed { _ in })
@@ -1053,6 +1208,7 @@ final class MacLink {
                 c.send(content: Data(deskcastToken.utf8), completion: .contentProcessed { _ in })   // prove it's Zac's phone
                 if !self.lastLook.isEmpty { c.send(content: Data((self.lastLook + "\n").utf8), completion: .contentProcessed { _ in }) }
                 self.readFrame(c)
+                self.sendCards()
             case .waiting:
                 c.cancel()   // this path (e.g. loopback/AWDL copy of the service) can't reach it: try the next one
             case .failed, .cancelled:
@@ -1078,7 +1234,16 @@ final class MacLink {
             let n = Int(head.dropFirst().withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian })
             c.receive(minimumIncompleteLength: n, maximumLength: n) { body, _, done, err in
                 guard let body, err == nil, !done else { c.cancel(); return }
-                if sid >= 0x80 {   // title packet: what window this stream shows
+                if sid == 0xF1 {   // "assign CARD PANEL" from the Mac app
+                    let p = String(decoding: body, as: UTF8.self).split(separator: " ")
+                    if p.count == 3, p[0] == "assign", let c = Int(p[1]), let k = Int(p[2]) {
+                        DispatchQueue.main.async { Panel.set(c, k); self.onAssign?(c) }
+                    }
+                } else if sid == 0xF0 {   // notification lines for the Notifications card
+                    let lines = String(decoding: body, as: UTF8.self).split(separator: "\n").map(String.init)
+                    self.notifs = lines
+                    DispatchQueue.main.async { NotifScene.all.allObjects.forEach { $0.show(lines) } }
+                } else if sid >= 0x80 {   // title packet: what window this stream shows
                     let t = String(decoding: body, as: UTF8.self)
                     self.titles[sid - 0x80] = t
                     DispatchQueue.main.async { MacBar.all.allObjects.filter { $0.sid == sid - 0x80 }.forEach { $0.title.text = t } }

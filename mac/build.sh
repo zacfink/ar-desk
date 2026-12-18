@@ -1,5 +1,25 @@
 #!/bin/sh
-# Rebuild deskcast with a stable signature so macOS keeps its Screen Recording permission across rebuilds.
-cd "$(dirname "$0")" && swiftc -O -o deskcast deskcast.swift && \
-codesign -f -s "Apple Development" --identifier ca.zacfinkelstein.deskcast deskcast && \
+# Build "AR Desk.app" (menu bar app; streams your Mac to AR Desk on the iPhone and lets you choose what each card shows).
+# Stable signature + bundle id so macOS keeps its Screen Recording permission across rebuilds.
+set -e
+cd "$(dirname "$0")"
+APP="AR Desk.app"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+swiftc -O -o "$APP/Contents/MacOS/ARDesk" main.swift ui.swift
+cp notifs.sh "$APP/Contents/Resources/"
+cat > "$APP/Contents/Info.plist" <<PL
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>ca.zacfinkelstein.deskcast</string>
+<key>CFBundleName</key><string>AR Desk</string>
+<key>CFBundleExecutable</key><string>ARDesk</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>1.0</string>
+<key>LSUIElement</key><true/>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>NSScreenCaptureUsageDescription</key><string>AR Desk shows your Mac's screen on your cards.</string>
+</dict></plist>
+PL
+codesign -f -s "Apple Development" "$APP"
 launchctl kickstart -k gui/$(id -u)/com.zac.deskcast

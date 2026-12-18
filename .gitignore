@@ -2,3 +2,4 @@ build/
 *.xcodeproj/xcuserdata/
 mac/deskcast
 ARDesk/DeskcastToken.swift
+mac/AR Desk.app/
