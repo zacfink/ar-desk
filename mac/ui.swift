@@ -36,69 +36,86 @@ let accent = Color(red: 0.36, green: 0.90, blue: 0.80)
 
 struct CardsView: View {
     @ObservedObject var s = ui
+    var sorted: [CardInfo] { s.cards.values.sorted { $0.id < $1.id } }
+    func name(_ c: CardInfo) -> String { c.panel < s.panels.count ? s.panels[c.panel] : "–" }
     var body: some View {
-        VStack(alignment: .leading, spacing: 22) {
-            HStack {
-                Text("AR Desk").font(.system(size: 26, weight: .bold, design: .rounded))
-                Spacer()
-                Circle().fill(s.connected ? Color.green : Color.orange).frame(width: 9, height: 9)
-                Text(s.connected ? "iPhone connected" : "Open AR Desk on your iPhone").foregroundStyle(.secondary)
-            }
-            if s.cards.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "rectangle.portrait.on.rectangle.portrait").font(.system(size: 44)).foregroundStyle(.secondary)
-                    Text(s.connected ? "No cards yet. Teach one in the app on your iPhone." : "Your cards show up here once the iPhone connects.")
-                        .foregroundStyle(.secondary)
-                }.frame(maxWidth: .infinity, minHeight: 300)
-            } else {
-                // the "device": your real cards, like the mouse picture in Logi Options+
-                HStack(spacing: 16) {
-                    ForEach(s.cards.values.sorted { $0.id < $1.id }) { c in
-                        let on = s.selected == c.id
-                        Button { withAnimation(.snappy) { s.selected = c.id } } label: {
-                            VStack(spacing: 8) {
-                                Image(nsImage: c.image).resizable().aspectRatio(63 / 88, contentMode: .fill)
-                                    .frame(width: 92, height: 128).clipShape(RoundedRectangle(cornerRadius: 9))
-                                    .overlay(RoundedRectangle(cornerRadius: 9).stroke(on ? accent : .white.opacity(0.15), lineWidth: on ? 3 : 1))
-                                    .shadow(color: on ? accent.opacity(0.5) : .clear, radius: 10)
-                                    .scaleEffect(on ? 1.05 : 1)
-                                Text("Card \(c.id + 1)").font(.caption.bold())
-                                Text(c.panel < s.panels.count ? s.panels[c.panel] : "–").font(.caption2).foregroundStyle(.secondary)
+        NavigationSplitView {
+            // Sidebar: your cards, like the device list in Logi Options+
+            List(selection: $s.selected) {
+                Section("Cards") {
+                    ForEach(sorted) { c in
+                        HStack(spacing: 10) {
+                            Image(nsImage: c.image).resizable().aspectRatio(63 / 88, contentMode: .fill)
+                                .frame(width: 26, height: 36).clipShape(RoundedRectangle(cornerRadius: 4))
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Card \(c.id + 1)").font(.body.weight(.medium))
+                                Text(name(c)).font(.caption).foregroundStyle(.secondary)
                             }
+                        }.padding(.vertical, 3).tag(c.id)
+                    }
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                HStack(spacing: 6) {
+                    Circle().fill(s.connected ? Color.green : Color.orange).frame(width: 8, height: 8)
+                    Text(s.connected ? "iPhone connected" : "Waiting for iPhone").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                }.padding(12)
+            }
+            .navigationSplitViewColumnWidth(min: 200, ideal: 220)
+        } detail: {
+            if let i = s.selected, let c = s.cards[i] { detail(c) }
+            else {
+                ContentUnavailableView(s.cards.isEmpty ? (s.connected ? "No cards yet" : "Connect your iPhone") : "Choose a card",
+                    systemImage: "rectangle.portrait.on.rectangle.portrait",
+                    description: Text(s.cards.isEmpty ? (s.connected ? "Teach a card in AR Desk on your iPhone." : "Open AR Desk on your iPhone, on the same Wi-Fi.")
+                                                      : "Pick a card on the left to choose what it shows."))
+            }
+        }
+        .frame(minWidth: 820, minHeight: 540)
+        .onAppear { if s.selected == nil { s.selected = s.cards.keys.min() } }
+        .onChange(of: s.cards.count) { _, _ in if s.selected == nil { s.selected = s.cards.keys.min() } }
+    }
+
+    // Detail: the card big on the left (like the mouse picture), its actions on the right
+    func detail(_ c: CardInfo) -> some View {
+        HStack(alignment: .top, spacing: 36) {
+            VStack(spacing: 12) {
+                Image(nsImage: c.image).resizable().aspectRatio(63 / 88, contentMode: .fill)
+                    .frame(width: 190, height: 265).clipShape(RoundedRectangle(cornerRadius: 14))
+                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(accent, lineWidth: 3))
+                    .shadow(color: accent.opacity(0.35), radius: 18)
+                Text("Card \(c.id + 1)").font(.title3.bold())
+            }
+            VStack(alignment: .leading, spacing: 14) {
+                Text("What this card shows").font(.title2.bold())
+                Text("Changes on your iPhone right away.").foregroundStyle(.secondary)
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                    ForEach(Array(s.panels.enumerated()), id: \.offset) { k, name in
+                        let on = c.panel == k
+                        Button { s.assign(c.id, k) } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: UIState.icon(name)).font(.title3).frame(width: 26)
+                                Text(name).font(.body.weight(.medium))
+                                Spacer()
+                                if on { Image(systemName: "checkmark.circle.fill").foregroundStyle(accent) }
+                            }
+                            .padding(14).frame(maxWidth: .infinity)
+                            .background(on ? accent.opacity(0.16) : Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(on ? accent : .clear, lineWidth: 1.5))
+                            .contentShape(Rectangle())
                         }.buttonStyle(.plain)
                     }
                 }
-                if let i = s.selected, let c = s.cards[i] {
-                    Text("Card \(i + 1) shows").font(.headline)
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 3), spacing: 12) {
-                        ForEach(Array(s.panels.enumerated()), id: \.offset) { k, name in
-                            let on = c.panel == k
-                            Button { s.assign(i, k) } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: UIState.icon(name)).font(.title3).frame(width: 26)
-                                    Text(name).font(.body.weight(.medium))
-                                    Spacer()
-                                    if on { Image(systemName: "checkmark.circle.fill").foregroundStyle(accent) }
-                                }
-                                .padding(14).frame(maxWidth: .infinity)
-                                .background(on ? accent.opacity(0.16) : Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
-                                .overlay(RoundedRectangle(cornerRadius: 12).stroke(on ? accent : .clear, lineWidth: 1.5))
-                                .contentShape(Rectangle())
-                            }.buttonStyle(.plain)
-                        }
-                    }
-                    if c.panel < s.panels.count, let sid = UIState.stream(s.panels[c.panel]) { WindowPicker(sid: sid) }
-                } else {
-                    Text("Click a card to choose what it shows.").foregroundStyle(.secondary)
+                if c.panel < s.panels.count, let sid = UIState.stream(s.panels[c.panel]) {
+                    WindowPicker(sid: sid).padding(.top, 6)
                 }
+                Spacer()
+                Text("Tip: ⌃⌥⌘T sends the front window to the Mac card you're looking at.").font(.caption).foregroundStyle(.secondary)
             }
-            Spacer(minLength: 0)
-            Text("Tip: ⌃⌥⌘T sends the front window to the Mac card you're looking at.").font(.caption).foregroundStyle(.secondary)
         }
-        .padding(28).frame(width: 720).frame(minHeight: 380)
-        .background(.ultraThinMaterial)
-        .onAppear { if s.selected == nil { s.selected = s.cards.keys.min() } }
-        .onChange(of: s.cards.count) { _, _ in if s.selected == nil { s.selected = s.cards.keys.min() } }
+        .padding(32)
+        .navigationTitle("Card \(c.id + 1)")
     }
 }
 
@@ -126,17 +143,19 @@ final class MenuBar: NSObject {
         super.init()
         item.button?.image = NSImage(systemSymbolName: "rectangle.portrait.on.rectangle.portrait", accessibilityDescription: "AR Desk")
         let m = NSMenu()
-        m.addItem(withTitle: "Choose what cards show…", action: #selector(open), keyEquivalent: ",").target = self
+        m.addItem(withTitle: "Open AR Desk", action: #selector(open), keyEquivalent: ",").target = self
         m.addItem(.separator())
         m.addItem(withTitle: "Quit AR Desk", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.menu = m
     }
     @objc func open() {
         if window == nil {
-            let w = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
-            w.titlebarAppearsTransparent = true; w.titleVisibility = .hidden; w.isMovableByWindowBackground = true
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+                             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+            w.title = "AR Desk"; w.isReleasedWhenClosed = false
             w.contentView = NSHostingView(rootView: CardsView())
-            w.appearance = NSAppearance(named: .darkAqua); w.isReleasedWhenClosed = false; w.center()
+            w.setFrameAutosaveName("ARDeskMain")
+            if w.frame.origin == .zero { w.center() }
             window = w
         }
         NSApp.activate(ignoringOtherApps: true)
@@ -147,4 +166,22 @@ final class MenuBar: NSObject {
 // Opening the app again (Finder, Spotlight, `open`) shows the cards window.
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool { menuBar.open(); return false }
+    // Closing the window keeps AR Desk streaming in the background (it's in the menu bar); Cmd-Q quits.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    func applicationDidFinishLaunching(_ n: Notification) {
+        // standard menu so ⌘Q / ⌘W / ⌘M work like any Mac app
+        let main = NSMenu(), appItem = NSMenuItem(), appMenu = NSMenu()
+        appMenu.addItem(withTitle: "About AR Desk", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Hide AR Desk", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "Quit AR Desk", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu; main.addItem(appItem)
+        let winItem = NSMenuItem(), winMenu = NSMenu(title: "Window")
+        winMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        winMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        winItem.submenu = winMenu; main.addItem(winItem)
+        NSApp.mainMenu = main
+        // opened by you (Finder, Spotlight, Dock) → show the window; started at login by launchd → stay quiet
+        if ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] != "com.zac.deskcast" { menuBar.open() }
+    }
 }

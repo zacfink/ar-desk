@@ -223,7 +223,7 @@ let shotSignal = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: cast.q)
 shotSignal.setEventHandler { cast.broadcast(0xF2, Data("shot".utf8)) }
 shotSignal.resume()
 let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
+app.setActivationPolicy(.regular)
 let menuBar = MenuBar()
 let appDelegate = AppDelegate()
 app.delegate = appDelegate
