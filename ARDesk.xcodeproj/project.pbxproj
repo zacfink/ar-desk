@@ -7,11 +7,13 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		5DE3B616016674BCE92D3196 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 672F32EDA59FBD2EE6C9A261 /* Assets.xcassets */; };
 		685B999B7ED4F2F041212F21 /* ARDeskApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = D518F1DA4015AC72C0FDC05A /* ARDeskApp.swift */; };
 		E757EF1551AA31B4E96FC80A /* DeskcastToken.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D4DE21F43D1C55A0EDADF1E /* DeskcastToken.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		672F32EDA59FBD2EE6C9A261 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		8D4DE21F43D1C55A0EDADF1E /* DeskcastToken.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeskcastToken.swift; sourceTree = "<group>"; };
 		C5E6FA740E9254BEE5F1301A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		D518F1DA4015AC72C0FDC05A /* ARDeskApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ARDeskApp.swift; sourceTree = "<group>"; };
@@ -23,6 +25,7 @@
 			isa = PBXGroup;
 			children = (
 				D518F1DA4015AC72C0FDC05A /* ARDeskApp.swift */,
+				672F32EDA59FBD2EE6C9A261 /* Assets.xcassets */,
 				8D4DE21F43D1C55A0EDADF1E /* DeskcastToken.swift */,
 				C5E6FA740E9254BEE5F1301A /* Info.plist */,
 			);
@@ -53,6 +56,7 @@
 			buildConfigurationList = 9E5839E4A979E2011482F902 /* Build configuration list for PBXNativeTarget "ARDesk" */;
 			buildPhases = (
 				17B4DC5C7B9C7B1013EB8900 /* Sources */,
+				946F741782F77C9C813CD530 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -98,6 +102,17 @@
 			);
 		};
 /* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		946F741782F77C9C813CD530 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				5DE3B616016674BCE92D3196 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		17B4DC5C7B9C7B1013EB8900 /* Sources */ = {

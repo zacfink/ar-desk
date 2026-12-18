@@ -1,11 +1,14 @@
-// Draws AppIcon.icns: letter-dot style (white "A." for AR Desk / the Ace) over fanned cards and a glowing panel.
+// Draws the app icon (Mac AppIcon.icns, iPhone AppIcon.appiconset): letter-dot style (white "A." for AR Desk / the Ace) over fanned cards and a glowing panel.
 import AppKit
 let S: CGFloat = 1024
 let img = NSImage(size: NSSize(width: S, height: S))
 img.lockFocus()
 let ctx = NSGraphicsContext.current!.cgContext
+// `icon.swift out.png ios`: full-bleed square for iOS (the system rounds it); otherwise the Mac's rounded tile
+let ios = CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "ios"
+if ios { ctx.translateBy(x: S / 2, y: S / 2); ctx.scaleBy(x: S / 824, y: S / 824); ctx.translateBy(x: -S / 2, y: -S / 2) }
 let r = CGRect(x: 0, y: 0, width: S, height: S).insetBy(dx: 100, dy: 100)
-let shape = NSBezierPath(roundedRect: r, xRadius: 185, yRadius: 185)
+let shape = ios ? NSBezierPath(rect: r) : NSBezierPath(roundedRect: r, xRadius: 185, yRadius: 185)
 shape.addClip()
 NSGradient(colors: [NSColor(red: 0.03, green: 0.20, blue: 0.20, alpha: 1), NSColor(red: 0.02, green: 0.08, blue: 0.10, alpha: 1)])!
     .draw(in: shape, angle: -90)
