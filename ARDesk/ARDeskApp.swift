@@ -105,7 +105,7 @@ struct ContentView: View {
                                 .background(Color.red, in: Capsule()).foregroundStyle(.white)
                         }
                         Spacer()
-                        Menu {
+                        if !model.recording { Menu {
                             Button { toggleRecording(model) } label: { Label("Record demo", systemImage: "record.circle") }
                             Button { model.headset = true } label: { Label("Headset mode", systemImage: "visionpro") }
                             Toggle(isOn: Binding(get: { model.locked }, set: { model.locked = $0; UserDefaults.standard.set($0, forKey: "locked") })) {
@@ -114,13 +114,20 @@ struct ContentView: View {
                             Toggle(isOn: Binding(get: { model.fixedFocus }, set: { model.fixedFocus = $0; UserDefaults.standard.set($0, forKey: "fixedFocus"); restart(model) })) {
                                 Label("Fixed focus", systemImage: "camera.metering.center.weighted")
                             }
+                            if !model.teaching && !model.teachingJoker {
+                                if model.cards.count < Model.maxCards {
+                                    Button { model.teaching = true; restart(model) } label: { Label("Add a card", systemImage: "plus.rectangle.portrait") }
+                                }
+                                Button { model.teachingJoker = true } label: { Label(model.hasJoker ? "Re-teach Joker" : "Teach the Joker", systemImage: "square.grid.2x2") }
+                                if model.jokerShown { Button { model.saveSetup?() } label: { Label("Save setup", systemImage: "square.and.arrow.down") } }
+                            }
                             Button { seenHelp = false } label: { Label("How it works", systemImage: "questionmark.circle") }
                             Divider()
                             Button(role: .destructive) { confirmReset = true } label: { Label("Forget all cards", systemImage: "trash") }
                         } label: {
                             Image(systemName: "ellipsis").font(.title3.bold()).frame(width: 48, height: 48)
                                 .background(.ultraThinMaterial, in: Circle()).foregroundStyle(.white)
-                        }
+                        } }
                     }
                     Spacer()
                 }
@@ -133,6 +140,7 @@ struct ContentView: View {
                         model.cards = []; model.teaching = true; restart(model)
                     }
                 } message: { Text("You'll teach them again one by one.") }
+                if !model.recording {
                 VStack(spacing: 14) {
                     Spacer()
                     let msg = model.teachingJoker ? "Joker: lay it flat, fill the frame" : model.teaching ? "Card \(model.cards.count + 1) · \(Panel.for(model.cards.count).name)\nLay it flat and fill the frame" : model.status
@@ -141,6 +149,11 @@ struct ContentView: View {
                             .padding(.horizontal, 16).padding(.vertical, 10)
                             .background(.ultraThinMaterial, in: Capsule()).environment(\.colorScheme, .dark)
                             .animation(.easeOut(duration: 0.2), value: msg)
+                            .task(id: model.status) {
+                                guard !model.teaching, !model.teachingJoker, !model.status.isEmpty else { return }
+                                try? await Task.sleep(for: .seconds(3))
+                                if !Task.isCancelled { withAnimation { model.status = "" } }
+                            }
                     }
                     HStack(spacing: 12) {
                         if model.teachingJoker {
@@ -149,13 +162,12 @@ struct ContentView: View {
                         } else if model.teaching {
                             pill("Use this card") { capture(model) }
                             if !model.cards.isEmpty { pill("Cancel", dim: true) { model.teaching = false } }
-                        } else {
-                            if model.cards.count < Model.maxCards { pill("Add card") { model.teaching = true; restart(model) } }
-                            if !model.hasJoker { pill("Joker", dim: true) { model.teachingJoker = true } }
-                            if model.jokerShown { pill("Save setup", dim: true) { model.saveSetup?() } }
+                        } else if model.cards.isEmpty {
+                            pill("Add card") { model.teaching = true; restart(model) }
                         }
                     }
                     .padding(.bottom, 40)
+                }
                 }
                 }
             }
@@ -884,6 +896,11 @@ struct ARContainer: UIViewRepresentable {
                 mm.lightingModel = .constant; mm.isDoubleSided = true
                 MacLink.shared.add(mm, sid)
                 p.geometry = plane
+                let bez = SCNPlane(width: mw + 0.008, height: mh + 0.008); bez.cornerRadius = 0.007
+                bez.firstMaterial?.diffuse.contents = Look.glass; bez.firstMaterial?.lightingModel = .constant
+                bez.firstMaterial?.isDoubleSided = true
+                let bn = SCNNode(geometry: bez); bn.position.z = -0.0015; bn.renderingOrder = -1
+                p.addChildNode(bn)
                 p.pivot = SCNMatrix4MakeTranslation(0, -Float(mh / 2), 0)
                 p.name = "sid-\(sid)"
                 // ◀ window name ▶ bar above the screen: air-tap to flip through your Mac's windows
@@ -1069,14 +1086,20 @@ final class MacBar: SKScene, Tappable {
             let l = SKLabelNode(text: t); l.fontSize = 44; l.fontName = Look.bold; l.verticalAlignmentMode = .center
             b.addChild(l); addChild(b)
         }
-        title.text = MacLink.shared.titles[sid] ?? (sid == 0 ? "Whole screen" : "Window \(sid)")
-        title.fontName = Look.bold; title.fontSize = 40; title.fontColor = .white
+        title.text = MacBar.short(MacLink.shared.titles[sid] ?? (sid == 0 ? "Whole screen" : "Window \(sid)"))
+        title.fontName = Look.bold; title.fontSize = 36; title.fontColor = .white
         title.verticalAlignmentMode = .center; title.position = CGPoint(x: 465, y: 50)
         addChild(title)
         MacBar.all.add(self)
     }
     required init?(coder: NSCoder) { fatalError() }
     func tap(_ name: String) { MacLink.shared.send("\(name) \(sid)") }
+    // "Privacy & Security (System Settings)" → "System Settings", capped so it never runs under the arrows
+    static func short(_ t: String) -> String {
+        var s = t
+        if let o = t.lastIndex(of: "("), t.hasSuffix(")") { s = String(t[t.index(after: o)..<t.index(before: t.endIndex)]) }
+        return s.count > 30 ? String(s.prefix(29)) + "…" : s
+    }
 }
 
 func button(_ text: String, name: String, at p: CGPoint) -> SKShapeNode {
@@ -1162,6 +1185,21 @@ final class MacLink {
     var lastLook = ""
     var notifs: [String] = []
     var onAssign: ((Int) -> Void)?
+    // One frame of the real screen (camera + panels + buttons) via ReplayKit in-app capture, sent to the Mac.
+    func sendShot() {
+        let r = RPScreenRecorder.shared()
+        guard !r.isRecording else { return }
+        var sent = false
+        r.startCapture(handler: { sb, type, _ in
+            guard type == .video, !sent, let px = sb.imageBuffer else { return }
+            sent = true
+            let ci = CIImage(cvPixelBuffer: px), k = 900 / ci.extent.width
+            let small = ci.transformed(by: CGAffineTransform(scaleX: k, y: k))
+            if let cg = CIContext().createCGImage(small, from: small.extent),
+               let jpg = UIImage(cgImage: cg).jpegData(compressionQuality: 0.7) { self.send("shot " + jpg.base64EncodedString()) }
+            DispatchQueue.main.async { r.stopCapture() }
+        })
+    }
     // Tell the Mac app which cards exist (photo + what each shows) so you can choose there.
     func sendCards() {
         q.async {
@@ -1185,9 +1223,12 @@ final class MacLink {
         materials[sid]?.add(m)
     }
     static let placeholder: UIImage = UIGraphicsImageRenderer(size: CGSize(width: 800, height: 500)).image { ctx in
-        UIColor(white: 0.12, alpha: 1).setFill(); ctx.fill(CGRect(x: 0, y: 0, width: 800, height: 500))
-        let t = "Looking for your Mac…\nRun deskcast on the Mac" as NSString
-        t.draw(in: CGRect(x: 60, y: 200, width: 680, height: 200), withAttributes: [.font: UIFont.boldSystemFont(ofSize: 40), .foregroundColor: UIColor.white])
+        UIColor(white: 0.07, alpha: 1).setFill(); ctx.fill(CGRect(x: 0, y: 0, width: 800, height: 500))
+        let c = NSMutableParagraphStyle(); c.alignment = .center
+        ("Connecting to your Mac…" as NSString).draw(in: CGRect(x: 40, y: 190, width: 720, height: 60), withAttributes:
+            [.font: UIFont(name: "AvenirNext-Bold", size: 40)!, .foregroundColor: UIColor.white, .paragraphStyle: c])
+        ("Keep AR Desk running on the Mac (menu bar)" as NSString).draw(in: CGRect(x: 40, y: 255, width: 720, height: 50), withAttributes:
+            [.font: UIFont(name: "AvenirNext-Medium", size: 26)!, .foregroundColor: UIColor(white: 1, alpha: 0.6), .paragraphStyle: c])
     }
 
     func start() {
@@ -1234,7 +1275,9 @@ final class MacLink {
             let n = Int(head.dropFirst().withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian })
             c.receive(minimumIncompleteLength: n, maximumLength: n) { body, _, done, err in
                 guard let body, err == nil, !done else { c.cancel(); return }
-                if sid == 0xF1 {   // "assign CARD PANEL" from the Mac app
+                if sid == 0xF2 {   // the Mac asks for a screenshot of this screen (UI checks from the Mac)
+                    DispatchQueue.main.async { self.sendShot() }
+                } else if sid == 0xF1 {   // "assign CARD PANEL" from the Mac app
                     let p = String(decoding: body, as: UTF8.self).split(separator: " ")
                     if p.count == 3, p[0] == "assign", let c = Int(p[1]), let k = Int(p[2]) {
                         DispatchQueue.main.async { Panel.set(c, k); self.onAssign?(c) }
@@ -1246,7 +1289,7 @@ final class MacLink {
                 } else if sid >= 0x80 {   // title packet: what window this stream shows
                     let t = String(decoding: body, as: UTF8.self)
                     self.titles[sid - 0x80] = t
-                    DispatchQueue.main.async { MacBar.all.allObjects.filter { $0.sid == sid - 0x80 }.forEach { $0.title.text = t } }
+                    DispatchQueue.main.async { MacBar.all.allObjects.filter { $0.sid == sid - 0x80 }.forEach { $0.title.text = MacBar.short(t) } }
                 } else if let img = UIImage(data: body) {
                     self.last[sid] = img
                     let mats = self.materials[sid]?.allObjects ?? []

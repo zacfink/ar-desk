@@ -140,6 +140,12 @@ final class Cast {
     }
     func handle(_ line: String) {
         if line.hasPrefix("panels ") { let n = line.dropFirst(7).split(separator: "|").map(String.init); DispatchQueue.main.async { ui.panels = n }; return }
+        if line.hasPrefix("shot ") {   // phone screenshot, asked for with `kill -USR1` (for checking the phone UI from the Mac)
+            if let d = Data(base64Encoded: String(line.dropFirst(5))) {
+                try? d.write(to: URL(fileURLWithPath: NSHomeDirectory() + "/Library/Caches/ardesk-shot.jpg")); print("shot saved")
+            }
+            return
+        }
         if line.hasPrefix("card ") {   // "card I P <base64 jpeg>": a taught card's photo and what it shows
             let p = line.split(separator: " ", maxSplits: 3)
             if p.count == 4, let i = Int(p[1]), let k = Int(p[2]), let d = Data(base64Encoded: String(p[3])), let img = NSImage(data: d) {
@@ -207,6 +213,11 @@ RegisterEventHotKey(UInt32(kVK_ANSI_T), UInt32(controlKey | optionKey | cmdKey),
 
 print("ready: waiting for AR Desk (capture starts when the phone connects); ⌃⌥⌘T throws the front window")
 DispatchQueue.main.async { ui.targets = cast.targets }
+// kill -USR1 <pid>: ask the phone for a screenshot → ~/Library/Caches/ardesk-shot.jpg
+signal(SIGUSR1, SIG_IGN)
+let shotSignal = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: cast.q)
+shotSignal.setEventHandler { cast.broadcast(0xF2, Data("shot".utf8)) }
+shotSignal.resume()
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let menuBar = MenuBar()
