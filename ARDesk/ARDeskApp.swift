@@ -51,7 +51,7 @@ struct ContentView: View {
     @Environment(\.scenePhase) var phase
     var body: some View {
         content
-            .onChange(of: phase) { _, p in if p != .active { model.saveMap?() } }
+            .onChange(of: phase) { _, p in if p != .active { model.saveMap?() } else { MacLink.shared.wake() } }
             .onAppear { UIApplication.shared.isIdleTimerDisabled = true; MacLink.shared.start() }   // hands-free: never auto-lock; find the Mac app
             .onChange(of: model.cards) { _, _ in MacLink.shared.sendCards() }
             .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
@@ -518,8 +518,8 @@ struct ARContainer: UIViewRepresentable {
             // tap = finger at (or past) the panel while on a button it has been on for 0.12 s; once per push
             if !touching, gap < 0.03, let name = hoverName, frame.timestamp - hoverSince > 0.12 {
                 touching = true
-                scene.tap(name); Haptics.tap()
-                model.status = "Tapped \(name)"
+                scene.tap(name)
+                model.status = ""   // the buzz + the panel changing are the feedback
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             } else if touching, gap > 0.06 { touching = false }   // pulled back: ready for the next tap
         }
@@ -1231,6 +1231,18 @@ final class MacLink {
             [.font: UIFont(name: "AvenirNext-Medium", size: 26)!, .foregroundColor: UIColor(white: 1, alpha: 0.6), .paragraphStyle: c])
     }
 
+    // Back on screen (after a prompt, lock or app switch): the old link and Bonjour browse may be dead; start fresh.
+    func wake() {
+        q.async {
+            if let c = self.conn {   // only a dead link gets replaced; one still connecting is left alone
+                switch c.state { case .ready, .preparing, .setup: return; default: break }
+            }
+            print("link: wake → reconnect")
+            self.conn?.cancel(); self.conn = nil
+            self.browser?.cancel(); self.browser = nil
+            DispatchQueue.main.async { self.start() }
+        }
+    }
     func start() {
         guard browser == nil else { return }
         let b = NWBrowser(for: .bonjour(type: "_ardesk._tcp", domain: nil), using: .tcp)
@@ -1253,6 +1265,7 @@ final class MacLink {
             case .waiting:
                 c.cancel()   // this path (e.g. loopback/AWDL copy of the service) can't reach it: try the next one
             case .failed, .cancelled:
+                print("link: \(st)")
                 if self.conn === c { self.conn = nil }
                 self.q.asyncAfter(deadline: .now() + 2) { if self.conn == nil { self.retry() } }
             default: break
@@ -1270,11 +1283,12 @@ final class MacLink {
     // packet: 1-byte stream id, 4-byte big-endian length, JPEG
     func readFrame(_ c: NWConnection) {
         c.receive(minimumIncompleteLength: 5, maximumLength: 5) { head, _, done, err in
-            guard let head, head.count == 5, err == nil, !done else { c.cancel(); return }
+            guard let head, head.count == 5, err == nil, !done else { print("link: head fail err=\(String(describing: err)) done=\(done) n=\(head?.count ?? -1)"); c.cancel(); return }
             let sid = Int(head[head.startIndex])
             let n = Int(head.dropFirst().withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian })
+            if n == 0 { self.readFrame(c); return }   // empty packet: nothing to show, keep the link
             c.receive(minimumIncompleteLength: n, maximumLength: n) { body, _, done, err in
-                guard let body, err == nil, !done else { c.cancel(); return }
+                guard let body, err == nil, !done else { print("link: body fail sid=\(sid) n=\(n) err=\(String(describing: err)) done=\(done)"); c.cancel(); return }
                 if sid == 0xF2 {   // the Mac asks for a screenshot of this screen (UI checks from the Mac)
                     DispatchQueue.main.async { self.sendShot() }
                 } else if sid == 0xF1 {   // "assign CARD PANEL" from the Mac app

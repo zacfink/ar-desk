@@ -58,7 +58,8 @@ final class Cast {
             let out = Pipe(); p.standardOutput = out
             guard (try? p.run()) != nil else { return }
             let data = out.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
-            self.q.async { self.broadcast(0xF0, data) }
+            let body = data.isEmpty ? Data("Nothing new".utf8) : data
+            self.q.async { self.broadcast(0xF0, body) }
         }
         notifTimer.resume()
     }
@@ -133,7 +134,10 @@ final class Cast {
     func step(_ sid: Int, _ dir: Int) async {
         let (_, ws) = await choices()
         var names: [String] = ["screen"]
-        for w in ws { if let n = w.owningApplication?.applicationName, !names.contains(n) { names.append(n) } }
+        // only windows you can see (hidden ones send no picture) and real apps, not helpers like "Open and Save Panel Service"
+        for w in ws where w.isOnScreen {
+            if let n = w.owningApplication?.applicationName, !n.hasSuffix("Service"), !names.contains(n) { names.append(n) }
+        }
         let cur = q.sync { sid < targets.count && !targets[sid].isEmpty ? targets[sid] : "screen" }
         let i = names.firstIndex(of: cur) ?? 0
         await retarget(sid, to: names[(i + dir + names.count) % names.count])
