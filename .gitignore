@@ -3,3 +3,4 @@ build/
 mac/deskcast
 ARDesk/DeskcastToken.swift
 mac/AR Desk.app/
+.DS_Store
