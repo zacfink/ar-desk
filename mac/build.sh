@@ -22,7 +22,7 @@ cat > "$APP/Contents/Info.plist" <<PL
 <key>NSScreenCaptureUsageDescription</key><string>AR Desk shows your Mac's screen on your cards.</string>
 </dict></plist>
 PL
-codesign -f -s "Apple Development" "$APP"
+~/Projects/letter-icons/glass/apply.sh "AR Desk" "$APP" "Apple Development"  # layered icon, then signs
 # install where Spotlight, Launchpad and the Dock find it; the login agent runs this copy
 rm -rf "/Applications/$APP" && ditto "$APP" "/Applications/$APP"
 launchctl kickstart -k gui/$(id -u)/com.zac.deskcast

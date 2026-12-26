@@ -19,6 +19,7 @@ targets:
         CODE_SIGN_STYLE: Automatic
         PRODUCT_BUNDLE_IDENTIFIER: ca.zacfinkelstein.ardesk
         GENERATE_INFOPLIST_FILE: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: ARDeskIcon
         INFOPLIST_KEY_NSCameraUsageDescription: "The camera finds your card and pins panels to it."
         INFOPLIST_KEY_UIRequiredDeviceCapabilities: arkit
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
