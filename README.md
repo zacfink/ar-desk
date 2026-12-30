@@ -2,7 +2,7 @@
 
 # AR Desk
 
-**Alpha:** it's early, so expect rough edges.
+**Alpha:** it works, but it's rough and features may be missing.
 
 Put a playing card on your desk, look at it through your iPhone, and a Mac window is standing on it.
 
