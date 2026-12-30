@@ -2,6 +2,8 @@
 
 # AR Desk
 
+**Alpha:** it's early, so expect rough edges.
+
 Put a playing card on your desk, look at it through your iPhone, and a Mac window is standing on it.
 
 - Each card shows something: your whole screen, one window, your calendar or notifications.
