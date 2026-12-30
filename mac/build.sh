@@ -22,7 +22,10 @@ cat > "$APP/Contents/Info.plist" <<PL
 <key>NSScreenCaptureUsageDescription</key><string>AR Desk shows your Mac's screen on your cards.</string>
 </dict></plist>
 PL
-~/Projects/letter-icons/glass/apply.sh "AR Desk" "$APP" "Apple Development"  # layered icon, then signs
+~/Projects/letter-icons/glass/apply.sh "AR Desk" "$APP" "Apple Development" 2>/dev/null || codesign -f -s "Apple Development" "$APP" 2>/dev/null || codesign -f -s - "$APP"  # my layered icon if this Mac has it, then signs
+# the phone and this Mac share a secret, so only your phone can connect
+tok=~/.config/deskcast/token; [ -s "$tok" ] || { mkdir -p ~/.config/deskcast; (umask 077; openssl rand -hex 16 > "$tok"); }
+[ -n "$NO_INSTALL" ] && exit
 # install where Spotlight, Launchpad and the Dock find it; the login agent runs this copy
 rm -rf "/Applications/$APP" && ditto "$APP" "/Applications/$APP"
-launchctl kickstart -k gui/$(id -u)/com.zac.deskcast
+launchctl kickstart -k gui/$(id -u)/com.zac.deskcast 2>/dev/null || open "/Applications/$APP"

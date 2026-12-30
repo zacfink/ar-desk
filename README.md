@@ -13,4 +13,13 @@ Put a playing card on your desk, look at it through your iPhone, and a Mac windo
 
 *The picture is a 3D recreation of the app.*
 
-[How to build it](docs/details.md)
+## Install
+
+```sh
+git clone https://github.com/zacfink/ar-desk.git && cd ar-desk
+mac/build.sh    # puts AR Desk in Applications and opens it
+```
+
+It needs macOS 14 and Apple's command line tools (`xcode-select --install`). Say yes when it asks to record your screen. Then put [AR Desk on your iPhone](https://github.com/zacfink/ar-desk-ios).
+
+[What's in the deck](docs/details.md)

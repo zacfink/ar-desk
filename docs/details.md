@@ -1,19 +1,13 @@
-# Building AR Desk
+# What's in AR Desk
 
 [Back to the front page](../README.md)
 
-## Build it
+The phone and Mac share a 32-character secret, so only your phone can connect. It's made for you the first time you build either one, and kept in `~/.config/deskcast/token`.
 
-```sh
-cd mac && ./build.sh      # builds AR Desk.app
-xcodegen                  # makes ARDesk.xcodeproj, then run it on a real iPhone
-```
-
-The phone and Mac share a 32-character token that stays out of git. The Mac reads `~/.config/deskcast/token`, and the phone gets it from `ARDesk/DeskcastToken.swift`.
-
-## What's in the deck
-| Folder | What |
+| File | What |
 |---|---|
-| `ARDesk/` | iPhone app (SwiftUI, ARKit, SceneKit, Vision) |
-| `mac/` | Mac app: `main.swift` (streaming), `ui.swift` (window), `build.sh` |
-| `project.yml` | XcodeGen project definition |
+| `mac/main.swift` | Streams your screen, windows and notifications |
+| `mac/ui.swift` | The window where you choose what each card shows |
+| `mac/build.sh` | Builds it and puts it in Applications |
+| `mac/selftest.py` | Checks the phone connection, with the app open |
+| [ar-desk-ios](https://github.com/zacfink/ar-desk-ios) | The iPhone app (SwiftUI, ARKit, SceneKit, Vision) |
